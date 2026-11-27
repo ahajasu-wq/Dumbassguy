@@ -90,6 +90,9 @@ jobs:
       uses: actions/checkout@v6
       with:
         submodules: recursive
+    - name: Apply patch
+      if: matrix.targetos == 'android'
+      run: git apply android-custom-resolution.patch
     - name: Cache Sailfish SDK images
       if: matrix.targetos == 'sailfish'
       uses: actions/cache@v6
