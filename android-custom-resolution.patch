@@ -88,10 +88,10 @@ index 68938c4..c0c2e9f 100644
  		return mWindowInsets;
 diff --git a/android/app/src/main/java/su/xash/engine/XashSurface.java b/android/app/src/main/java/su/xash/engine/XashSurface.java
 new file mode 100644
-index 0000000..4a9e715
+index 0000000..a27de56
 --- /dev/null
 +++ b/android/app/src/main/java/su/xash/engine/XashSurface.java
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,55 @@
 +package su.xash.engine;
 +
 +import android.content.Context;
@@ -99,6 +99,8 @@ index 0000000..4a9e715
 +import android.view.InputDevice;
 +import android.view.MotionEvent;
 +import android.view.View;
++import android.view.ViewGroup;
++import android.widget.RelativeLayout;
 +
 +import org.libsdl.app.SDLSurface;
 +
@@ -107,6 +109,11 @@ index 0000000..4a9e715
 +class XashSurface extends SDLSurface {
 +	XashSurface(Context context) {
 +		super(context);
++
++		// SDLActivity adds us with WRAP_CONTENT, then SurfaceHolder.setFixedSize also
++		// shrinks the view itself. Stay fullscreen, so that the buffer gets stretched
++		setLayoutParams(new RelativeLayout.LayoutParams(
++			ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 +
 +	}
 +
