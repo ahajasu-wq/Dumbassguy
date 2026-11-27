@@ -1,0 +1,308 @@
+diff --git a/android/app/proguard-rules.pro b/android/app/proguard-rules.pro
+index adab42b..b8157b9 100644
+--- a/android/app/proguard-rules.pro
++++ b/android/app/proguard-rules.pro
+@@ -22,6 +22,8 @@
+ 
+ -keep class su.xash.engine.XashActivity {
+     float[] getWindowInsets();
++    boolean setRenderResolution(int, int);
++    int[] getRenderResolution();
+     java.lang.String loadAndroidID();
+     java.lang.String getAndroidID();
+     void saveAndroidID(java.lang.String);
+diff --git a/android/app/src/main/java/su/xash/engine/XashActivity.java b/android/app/src/main/java/su/xash/engine/XashActivity.java
+index 68938c4..c0c2e9f 100644
+--- a/android/app/src/main/java/su/xash/engine/XashActivity.java
++++ b/android/app/src/main/java/su/xash/engine/XashActivity.java
+@@ -1,6 +1,7 @@
+ package su.xash.engine;
+ 
+ import android.annotation.SuppressLint;
++import android.content.Context;
+ import android.content.Intent;
+ import android.content.pm.ActivityInfo;
+ import android.content.res.AssetManager;
+@@ -15,6 +16,7 @@ import android.view.DisplayCutout;
+ import android.view.WindowManager;
+ 
+ import org.libsdl.app.SDLActivity;
++import org.libsdl.app.SDLSurface;
+ 
+ import su.xash.engine.util.CrashReports;
+ import su.xash.engine.util.Prefs;
+@@ -29,6 +31,8 @@ public class XashActivity extends SDLActivity {
+ 	private volatile float[] mWindowInsets = new float[4];
+ 	private String mPackageName;
+ 	private static final String TAG = "XashActivity";
++	// custom render size, null means native. Only changed from the SDL thread
++	private volatile int[] mRenderSize;
+ 
+ 	@Override
+ 	protected void onCreate(Bundle savedInstanceState) {
+@@ -54,6 +58,45 @@ public class XashActivity extends SDLActivity {
+ 		}
+ 	}
+ 
++	@Override
++	protected SDLSurface createSDLSurface(Context context) {
++		return new XashSurface(context);
++	}
++
++	// called from native code. Zero or native size restores the native resolution
++	private boolean setRenderResolution(int width, int height) {
++		final SDLSurface surface = mSurface;
++		if (surface == null)
++			return false;
++
++		int viewWidth = surface.getWidth(), viewHeight = surface.getHeight();
++		boolean isNative = width <= 0 || height <= 0 || (width >= viewWidth && height >= viewHeight);
++
++		// SDL refuses to use a portrait surface in a landscape activity
++		if (!isNative && (width < height || width < 320 || height < 200))
++			return false;
++
++		final int[] size = isNative ? null : new int[] { width, height };
++		if (Arrays.equals(size, mRenderSize))
++			return true;
++
++		mRenderSize = size;
++		Log.i(TAG, "render resolution: " + (size == null ? "native" : width + "x" + height));
++
++		runOnUiThread(() -> {
++			if (size == null)
++				surface.getHolder().setSizeFromLayout();
++			else
++				surface.getHolder().setFixedSize(size[0], size[1]);
++		});
++		return true;
++	}
++
++	// called from native code
++	private int[] getRenderResolution() {
++		return mRenderSize;
++	}
++
+ 	// JNI reads a snapshot; all View access stays on Android's UI thread.
+ 	private float[] getWindowInsets() {
+ 		return mWindowInsets;
+diff --git a/android/app/src/main/java/su/xash/engine/XashSurface.java b/android/app/src/main/java/su/xash/engine/XashSurface.java
+new file mode 100644
+index 0000000..a27de56
+--- /dev/null
++++ b/android/app/src/main/java/su/xash/engine/XashSurface.java
+@@ -0,0 +1,55 @@
++package su.xash.engine;
++
++import android.content.Context;
++import android.graphics.Matrix;
++import android.view.InputDevice;
++import android.view.MotionEvent;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.RelativeLayout;
++
++import org.libsdl.app.SDLSurface;
++
++// With a custom render resolution the surface buffer (mWidth x mHeight) differs from the
++// view size, but Android reports input in view coordinates while SDL expects buffer ones.
++class XashSurface extends SDLSurface {
++	XashSurface(Context context) {
++		super(context);
++
++		// SDLActivity adds us with WRAP_CONTENT, then SurfaceHolder.setFixedSize also
++		// shrinks the view itself. Stay fullscreen, so that the buffer gets stretched
++		setLayoutParams(new RelativeLayout.LayoutParams(
++			ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
++
++	}
++
++	@Override
++	public boolean onTouch(View v, MotionEvent event) {
++		MotionEvent scaled = toSurface(event);
++		boolean result = super.onTouch(v, scaled);
++		scaled.recycle();
++		return result;
++	}
++
++	// mouse hover and scroll
++	@Override
++	public boolean dispatchGenericMotionEvent(MotionEvent event) {
++		if (!event.isFromSource(InputDevice.SOURCE_CLASS_POINTER))
++			return super.dispatchGenericMotionEvent(event);
++
++		MotionEvent scaled = toSurface(event);
++		boolean result = super.dispatchGenericMotionEvent(scaled);
++		scaled.recycle();
++		return result;
++	}
++
++	private MotionEvent toSurface(MotionEvent event) {
++		MotionEvent copy = MotionEvent.obtain(event);
++		if (getWidth() > 0 && getHeight() > 0) {
++			Matrix matrix = new Matrix();
++			matrix.setScale(mWidth / getWidth(), mHeight / getHeight());
++			copy.transform(matrix);
++		}
++		return copy;
++	}
++}
+diff --git a/engine/platform/android/android.c b/engine/platform/android/android.c
+index 3ce0b70..1e4cc68 100644
+--- a/engine/platform/android/android.c
++++ b/engine/platform/android/android.c
+@@ -35,6 +35,8 @@ struct jnimethods_s
+ 	jmethodID getAndroidID;
+ 	jmethodID saveAndroidID;
+ 	jmethodID getWindowInsets;
++	jmethodID setRenderResolution;
++	jmethodID getRenderResolution;
+ } jni;
+ 
+ void Android_Init( void )
+@@ -49,6 +51,8 @@ void Android_Init( void )
+ 	jni.getAndroidID = (*jni.env)->GetMethodID( jni.env, jni.actcls, "getAndroidID", "()Ljava/lang/String;" );
+ 	jni.saveAndroidID = (*jni.env)->GetMethodID( jni.env, jni.actcls, "saveAndroidID", "(Ljava/lang/String;)V" );
+ 	jni.getWindowInsets = (*jni.env)->GetMethodID( jni.env, jni.actcls, "getWindowInsets", "()[F" );
++	jni.setRenderResolution = (*jni.env)->GetMethodID( jni.env, jni.actcls, "setRenderResolution", "(II)Z" );
++	jni.getRenderResolution = (*jni.env)->GetMethodID( jni.env, jni.actcls, "getRenderResolution", "()[I" );
+ #endif // !XASH_SDL
+ }
+ 
+@@ -145,3 +149,39 @@ void Android_GetWindowInsets( float insets[4] )
+ 	(*jni.env)->GetFloatArrayRegion( jni.env, result, 0, 4, insets );
+ 	(*jni.env)->DeleteLocalRef( jni.env, result );
+ }
++
++/*
++========================
++Android_SetRenderResolution
++
++resize the surface buffer, the system compositor scales it to the screen.
++zero or native size restores the native resolution
++========================
++*/
++qboolean Android_SetRenderResolution( int width, int height )
++{
++	return (*jni.env)->CallBooleanMethod( jni.env, jni.activity, jni.setRenderResolution, width, height );
++}
++
++/*
++========================
++Android_GetRenderResolution
++
++returns false if running at native resolution
++========================
++*/
++qboolean Android_GetRenderResolution( int *width, int *height )
++{
++	jintArray result = (*jni.env)->CallObjectMethod( jni.env, jni.activity, jni.getRenderResolution );
++	jint size[2];
++
++	if( !result )
++		return false;
++
++	(*jni.env)->GetIntArrayRegion( jni.env, result, 0, 2, size );
++	(*jni.env)->DeleteLocalRef( jni.env, result );
++	*width = size[0];
++	*height = size[1];
++
++	return true;
++}
+diff --git a/engine/platform/platform.h b/engine/platform/platform.h
+index 204418f..cce0ff0 100644
+--- a/engine/platform/platform.h
++++ b/engine/platform/platform.h
+@@ -105,6 +105,8 @@ void Android_SaveID( const char *id );
+ void Android_Init( void );
+ void *Android_GetNativeObject( const char *name );
+ void Android_GetWindowInsets( float insets[4] );
++qboolean Android_SetRenderResolution( int width, int height );
++qboolean Android_GetRenderResolution( int *width, int *height );
+ void Android_Shutdown( void );
+ #endif
+ 
+diff --git a/engine/platform/sdl2/vid_sdl2.c b/engine/platform/sdl2/vid_sdl2.c
+index bae3b22..f7e6a94 100644
+--- a/engine/platform/sdl2/vid_sdl2.c
++++ b/engine/platform/sdl2/vid_sdl2.c
+@@ -264,7 +264,15 @@ static void R_InitVideoModes( void )
+ 	if( !modes )
+ 		return;
+ 
+-	vidmodes = Mem_Malloc( host.mempool, modes * sizeof( vidmode_t ) );
++#if XASH_ANDROID
++	// SDL only reports the native mode, offer scaled down ones with the same aspect
++	static const float scales[] = { 0.75f, 2.0f / 3.0f, 0.5f };
++	const int extra_modes = ARRAYSIZE( scales );
++#else
++	const int extra_modes = 0;
++#endif // XASH_ANDROID
++
++	vidmodes = Mem_Malloc( host.mempool, ( modes + extra_modes ) * sizeof( vidmode_t ) );
+ 
+ 	char buf[MAX_VA_STRING];
+ 
+@@ -299,6 +307,27 @@ static void R_InitVideoModes( void )
+ 		num_vidmodes++;
+ 	}
+ 
++#if XASH_ANDROID
++	SDL_DisplayMode native;
++
++	if( SDL_GetDesktopDisplayMode( display_index, &native ) < 0 )
++		return;
++
++	for( int i = 0; i < extra_modes; i++ )
++	{
++		const int w = (int)( native.w * scales[i] ) & ~1;
++		const int h = (int)( native.h * scales[i] ) & ~1;
++
++		if( w < VID_MIN_WIDTH || h < VID_MIN_HEIGHT || w < h )
++			continue;
++
++		vidmodes[num_vidmodes].width = w;
++		vidmodes[num_vidmodes].height = h;
++		Q_snprintf( buf, sizeof( buf ), "%ix%i", w, h );
++		vidmodes[num_vidmodes].desc = copystring( buf );
++		num_vidmodes++;
++	}
++#endif // XASH_ANDROID
+ }
+ 
+ static void R_FreeVideoModes( void )
+@@ -407,6 +436,15 @@ void VID_SaveWindowSize( int width, int height )
+ 	int render_w = width, render_h = height;
+ 
+ 	VID_GetWindowSizeInPixels( host.hWnd, sw.renderer, &render_w, &render_h );
++#if XASH_ANDROID
++	// the surface is resized asynchronously and SDL may still report the old or
++	// the display size, so trust the requested one
++	if( Android_GetRenderResolution( &width, &height ))
++	{
++		render_w = width;
++		render_h = height;
++	}
++#endif // XASH_ANDROID
+ #if XASH_SAILFISH
+ 	Sailfish_KeepWindowSize( &width, &height, &render_w, &render_h );
+ #endif
+@@ -1005,6 +1043,18 @@ rserr_t R_ChangeDisplaySettings( int width, int height, window_mode_t window_mod
+ 	if( err != rserr_ok )
+ 		return err;
+ 
++#if XASH_ANDROID
++	{
++		int w, h;
++
++		if( !Android_SetRenderResolution( width, height ))
++			Con_Printf( S_ERROR "%s: unsupported resolution %dx%d (portrait or too small)\n", __func__, width, height );
++
++		SDL_GetWindowSize( host.hWnd, &w, &h );
++		VID_SaveWindowSize( w, h );
++	}
++#endif // XASH_ANDROID
++
+ 	SDL_DisplayMode display_mode;
+ 	SDL_GetWindowDisplayMode( host.hWnd, &display_mode );
+ 	refState.desktopBitsPixel = SDL_BITSPERPIXEL( display_mode.format );
