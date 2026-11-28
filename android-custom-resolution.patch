@@ -149,12 +149,12 @@ index 0000000..a27de56
 +}
 diff --git a/engine/client/cl_cs2fx.c b/engine/client/cl_cs2fx.c
 new file mode 100644
-index 0000000..b80cc77
+index 0000000..8217e16
 --- /dev/null
 +++ b/engine/client/cl_cs2fx.c
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,372 @@
 +/*
-+cl_cs2fx.c - optional kill banner and bullet tracers for CS-style games
++cl_cs2fx.c - optional kill banner, bullet tracers and recoil dot for CS-style games
 +
 +This program is free software: you can redistribute it and/or modify
 +it under the terms of the GNU General Public License as published by
@@ -182,6 +182,17 @@ index 0000000..b80cc77
 +static CVAR_DEFINE_AUTO( cl_bullettracers_color, "5", FCVAR_ARCHIVE, "0 - white, 1 - red, 2 - green, 3 - blue, 5 - yellow" );
 +static CVAR_DEFINE_AUTO( cl_bullettracers_speed, "6000", FCVAR_ARCHIVE, "bullet tracer speed" );
 +static CVAR_DEFINE_AUTO( cl_bullettracers_length, "0.6", FCVAR_ARCHIVE, "bullet tracer length, 0.1 - 1" );
++
++static CVAR_DEFINE_AUTO( cl_recoildot, "0", FCVAR_ARCHIVE, "show a dot where your last bullet went" );
++static CVAR_DEFINE_AUTO( cl_recoildot_size, "1", FCVAR_ARCHIVE, "recoil dot scale" );
++static CVAR_DEFINE_AUTO( cl_recoildot_time, "0.25", FCVAR_ARCHIVE, "recoil dot duration in seconds" );
++static CVAR_DEFINE_AUTO( cl_recoildot_color, "255 60 60", FCVAR_ARCHIVE, "recoil dot color, red green blue" );
++
++static struct
++{
++	double time;
++	vec3_t point; // where the last own bullet went
++} recoildot;
 +
 +static struct
 +{
@@ -248,10 +259,7 @@ index 0000000..b80cc77
 +{
 +	vec3_t muzzle, dir, vel;
 +
-+	if( !tracer.shooter || !cl_bullettracers.value )
-+		return;
-+
-+	if( cl_bullettracers.value < 2.0f && tracer.shooter != cl.playernum + 1 )
++	if( !tracer.shooter )
 +		return;
 +
 +	if( VectorDistance( start, end ) < TRACER_MIN_DISTANCE )
@@ -263,8 +271,20 @@ index 0000000..b80cc77
 +	{
 +		VectorCopy( start, tracer.origin );
 +		tracer.has_origin = true;
++
++		if( tracer.shooter == cl.playernum + 1 )
++		{
++			VectorCopy( hit, recoildot.point );
++			recoildot.time = host.realtime;
++		}
 +	}
 +	else if( !VectorCompare( start, tracer.origin ))
++		return;
++
++	if( !cl_bullettracers.value )
++		return;
++
++	if( cl_bullettracers.value < 2.0f && tracer.shooter != cl.playernum + 1 )
 +		return;
 +
 +	CL_Tracers_Muzzle( tracer.shooter, start, muzzle );
@@ -438,6 +458,49 @@ index 0000000..b80cc77
 +		SCR_KillBanner_Text( cx, text_y + text_height, banner.victim, white, 200 * fade );
 +}
 +
++/*
++==============================================================================
++
++RECOIL DOT
++
++==============================================================================
++*/
++void SCR_DrawRecoilDot( void )
++{
++	static const byte black[3] = { 0, 0, 0 };
++	int r = 255, g = 60, b = 60;
++	vec3_t screen;
++
++	if( cls.state != ca_active || !cl_recoildot.value || cl.background || !recoildot.time )
++		return;
++
++	if( cl.local.health <= 0 || cl.viewentity != cl.playernum + 1 || CL_IsThirdPerson( ))
++		return;
++
++	const float duration = bound( 0.05f, cl_recoildot_time.value, 2.0f );
++	const float age = host.realtime - recoildot.time;
++
++	if( age < 0.0f || age > duration )
++		return;
++
++	if( ref.dllFuncs.WorldToScreen( recoildot.point, screen ))
++		return; // behind the camera
++
++	const int x = clgame.viewport[0] + clgame.viewport[2] * 0.5f * ( 1.0f + screen[0] );
++	const int y = clgame.viewport[1] + clgame.viewport[3] * 0.5f * ( 1.0f - screen[1] );
++	const int radius = Q_max( 2, (int)( refState.height * 0.006f * bound( 0.3f, cl_recoildot_size.value, 5.0f )));
++	const float fade = bound( 0.0f, ( duration - age ) / ( duration * 0.4f ), 1.0f );
++	byte color[3];
++
++	sscanf( cl_recoildot_color.string, "%d %d %d", &r, &g, &b );
++	color[0] = bound( 0, r, 255 );
++	color[1] = bound( 0, g, 255 );
++	color[2] = bound( 0, b, 255 );
++
++	SCR_KillBanner_Diamond( x, y, radius + 2, black, 160 * fade );
++	SCR_KillBanner_Diamond( x, y, radius, color, 255 * fade );
++}
++
 +static void SCR_KillBanner_Test_f( void )
 +{
 +	if( banner.streak >= BANNER_MAX_PIPS )
@@ -456,6 +519,10 @@ index 0000000..b80cc77
 +	Cvar_RegisterVariable( &cl_bullettracers_color );
 +	Cvar_RegisterVariable( &cl_bullettracers_speed );
 +	Cvar_RegisterVariable( &cl_bullettracers_length );
++	Cvar_RegisterVariable( &cl_recoildot );
++	Cvar_RegisterVariable( &cl_recoildot_size );
++	Cvar_RegisterVariable( &cl_recoildot_time );
++	Cvar_RegisterVariable( &cl_recoildot_color );
 +	Cmd_AddCommand( "killbanner_test", SCR_KillBanner_Test_f, "preview the kill banner" );
 +}
 diff --git a/engine/client/cl_events.c b/engine/client/cl_events.c
@@ -568,7 +635,7 @@ index 7422042..50f5b37 100644
  #ifdef _DEBUG
  	Cvar_RegisterVariable( &cl_showents );
 diff --git a/engine/client/cl_view.c b/engine/client/cl_view.c
-index b428096..8cb7867 100644
+index b428096..aae598b 100644
 --- a/engine/client/cl_view.c
 +++ b/engine/client/cl_view.c
 @@ -22,6 +22,11 @@ GNU General Public License for more details.
@@ -632,17 +699,18 @@ index b428096..8cb7867 100644
  		S_UpdateFrame( &rvp );
  		viewnum++;
  
-@@ -558,6 +597,8 @@ void V_PostRender( void )
+@@ -558,6 +597,9 @@ void V_PostRender( void )
  		SCR_RSpeeds();
  		SCR_NetSpeeds();
  		SCR_DrawPos();
 +		SCR_DrawKeys();
 +		SCR_DrawKillBanner();
++		SCR_DrawRecoilDot();
  		SCR_DrawEnts();
  		SCR_DrawNetGraph();
  		SCR_DrawUserCmd();
 diff --git a/engine/client/client.h b/engine/client/client.h
-index ecb69a1..dc01b20 100644
+index ecb69a1..744c488 100644
 --- a/engine/client/client.h
 +++ b/engine/client/client.h
 @@ -716,6 +716,10 @@ extern convar_t	cl_clockreset;
@@ -656,7 +724,7 @@ index ecb69a1..dc01b20 100644
  extern convar_t hud_scale_minimal_width;
  extern convar_t	r_showtextures;
  extern convar_t	r_showtextures_zoom;
-@@ -980,6 +984,17 @@ void SCR_NetSpeeds( void );
+@@ -980,6 +984,18 @@ void SCR_NetSpeeds( void );
  void SCR_RSpeeds( void );
  void SCR_DrawFPS( int height );
  void SCR_DrawPos( void );
@@ -671,6 +739,7 @@ index ecb69a1..dc01b20 100644
 +void CL_Tracers_Trace( const float *start, const float *end, const float *hit );
 +void CL_KillBanner_UserMessage( const char *name, const byte *buf, int size );
 +void SCR_DrawKillBanner( void );
++void SCR_DrawRecoilDot( void );
  void SCR_DrawEnts( void );
  void SCR_DrawUserCmd( void );
  
