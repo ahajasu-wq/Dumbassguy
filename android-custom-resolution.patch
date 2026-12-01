@@ -1,0 +1,6330 @@
+diff --git a/android/app/proguard-rules.pro b/android/app/proguard-rules.pro
+index adab42b..b8157b9 100644
+--- a/android/app/proguard-rules.pro
++++ b/android/app/proguard-rules.pro
+@@ -22,6 +22,8 @@
+ 
+ -keep class su.xash.engine.XashActivity {
+     float[] getWindowInsets();
++    boolean setRenderResolution(int, int);
++    int[] getRenderResolution();
+     java.lang.String loadAndroidID();
+     java.lang.String getAndroidID();
+     void saveAndroidID(java.lang.String);
+diff --git a/android/app/src/main/java/su/xash/engine/XashActivity.java b/android/app/src/main/java/su/xash/engine/XashActivity.java
+index 68938c4..b40c680 100644
+--- a/android/app/src/main/java/su/xash/engine/XashActivity.java
++++ b/android/app/src/main/java/su/xash/engine/XashActivity.java
+@@ -1,6 +1,7 @@
+ package su.xash.engine;
+ 
+ import android.annotation.SuppressLint;
++import android.content.Context;
+ import android.content.Intent;
+ import android.content.pm.ActivityInfo;
+ import android.content.res.AssetManager;
+@@ -8,6 +9,7 @@ import android.os.Build;
+ import android.os.Bundle;
+ import android.provider.Settings.Secure;
+ import android.util.Log;
++import android.view.Display;
+ import android.view.KeyEvent;
+ import android.view.View;
+ import android.view.WindowInsets;
+@@ -15,6 +17,7 @@ import android.view.DisplayCutout;
+ import android.view.WindowManager;
+ 
+ import org.libsdl.app.SDLActivity;
++import org.libsdl.app.SDLSurface;
+ 
+ import su.xash.engine.util.CrashReports;
+ import su.xash.engine.util.Prefs;
+@@ -29,6 +32,8 @@ public class XashActivity extends SDLActivity {
+ 	private volatile float[] mWindowInsets = new float[4];
+ 	private String mPackageName;
+ 	private static final String TAG = "XashActivity";
++	// custom render size, null means native. Only changed from the SDL thread
++	private volatile int[] mRenderSize;
+ 
+ 	@Override
+ 	protected void onCreate(Bundle savedInstanceState) {
+@@ -42,6 +47,8 @@ public class XashActivity extends SDLActivity {
+ 
+ 		SoftKeyboardPan.assistActivity(this);
+ 
++		requestHighRefreshRate();
++
+ 		// mSurface is null if SDL failed to start and shows its error dialog
+ 		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && mSurface != null) {
+ 			mSurface.setOnApplyWindowInsetsListener((view, insets) -> {
+@@ -54,6 +61,67 @@ public class XashActivity extends SDLActivity {
+ 		}
+ 	}
+ 
++	// many phones keep games at 60 Hz unless the highest rate is asked for
++	private void requestHighRefreshRate() {
++		if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M)
++			return;
++
++		Display display = getWindowManager().getDefaultDisplay();
++		Display.Mode current = display.getMode();
++		Display.Mode best = current;
++
++		for (Display.Mode mode : display.getSupportedModes()) {
++			if (mode.getPhysicalWidth() == current.getPhysicalWidth()
++				&& mode.getPhysicalHeight() == current.getPhysicalHeight()
++				&& mode.getRefreshRate() > best.getRefreshRate())
++				best = mode;
++		}
++
++		WindowManager.LayoutParams params = getWindow().getAttributes();
++		params.preferredDisplayModeId = best.getModeId();
++		getWindow().setAttributes(params);
++		Log.i(TAG, "display refresh rate: " + best.getRefreshRate());
++	}
++
++	@Override
++	protected SDLSurface createSDLSurface(Context context) {
++		return new XashSurface(context);
++	}
++
++	// called from native code. Zero or native size restores the native resolution
++	private boolean setRenderResolution(int width, int height) {
++		final SDLSurface surface = mSurface;
++		if (surface == null)
++			return false;
++
++		int viewWidth = surface.getWidth(), viewHeight = surface.getHeight();
++		boolean isNative = width <= 0 || height <= 0 || (width >= viewWidth && height >= viewHeight);
++
++		// SDL refuses to use a portrait surface in a landscape activity
++		if (!isNative && (width < height || width < 320 || height < 200))
++			return false;
++
++		final int[] size = isNative ? null : new int[] { width, height };
++		if (Arrays.equals(size, mRenderSize))
++			return true;
++
++		mRenderSize = size;
++		Log.i(TAG, "render resolution: " + (size == null ? "native" : width + "x" + height));
++
++		runOnUiThread(() -> {
++			if (size == null)
++				surface.getHolder().setSizeFromLayout();
++			else
++				surface.getHolder().setFixedSize(size[0], size[1]);
++		});
++		return true;
++	}
++
++	// called from native code
++	private int[] getRenderResolution() {
++		return mRenderSize;
++	}
++
+ 	// JNI reads a snapshot; all View access stays on Android's UI thread.
+ 	private float[] getWindowInsets() {
+ 		return mWindowInsets;
+diff --git a/android/app/src/main/java/su/xash/engine/XashSurface.java b/android/app/src/main/java/su/xash/engine/XashSurface.java
+new file mode 100644
+index 0000000..a27de56
+--- /dev/null
++++ b/android/app/src/main/java/su/xash/engine/XashSurface.java
+@@ -0,0 +1,55 @@
++package su.xash.engine;
++
++import android.content.Context;
++import android.graphics.Matrix;
++import android.view.InputDevice;
++import android.view.MotionEvent;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.RelativeLayout;
++
++import org.libsdl.app.SDLSurface;
++
++// With a custom render resolution the surface buffer (mWidth x mHeight) differs from the
++// view size, but Android reports input in view coordinates while SDL expects buffer ones.
++class XashSurface extends SDLSurface {
++	XashSurface(Context context) {
++		super(context);
++
++		// SDLActivity adds us with WRAP_CONTENT, then SurfaceHolder.setFixedSize also
++		// shrinks the view itself. Stay fullscreen, so that the buffer gets stretched
++		setLayoutParams(new RelativeLayout.LayoutParams(
++			ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
++
++	}
++
++	@Override
++	public boolean onTouch(View v, MotionEvent event) {
++		MotionEvent scaled = toSurface(event);
++		boolean result = super.onTouch(v, scaled);
++		scaled.recycle();
++		return result;
++	}
++
++	// mouse hover and scroll
++	@Override
++	public boolean dispatchGenericMotionEvent(MotionEvent event) {
++		if (!event.isFromSource(InputDevice.SOURCE_CLASS_POINTER))
++			return super.dispatchGenericMotionEvent(event);
++
++		MotionEvent scaled = toSurface(event);
++		boolean result = super.dispatchGenericMotionEvent(scaled);
++		scaled.recycle();
++		return result;
++	}
++
++	private MotionEvent toSurface(MotionEvent event) {
++		MotionEvent copy = MotionEvent.obtain(event);
++		if (getWidth() > 0 && getHeight() > 0) {
++			Matrix matrix = new Matrix();
++			matrix.setScale(mWidth / getWidth(), mHeight / getHeight());
++			copy.transform(matrix);
++		}
++		return copy;
++	}
++}
+diff --git a/engine/client/cl_cs2fx.c b/engine/client/cl_cs2fx.c
+new file mode 100644
+index 0000000..aad0c3f
+--- /dev/null
++++ b/engine/client/cl_cs2fx.c
+@@ -0,0 +1,795 @@
++/*
++cl_cs2fx.c - optional kill banner, bullet tracers and recoil dot for CS-style games
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++*/
++
++#include "common.h"
++#include "client.h"
++#include "cl_tent.h"
++
++#define BANNER_MAX_PIPS      5
++#define TRACER_MIN_DISTANCE  1000.0f // shorter traces are not bullets
++
++static CVAR_DEFINE_AUTO( cl_killbanner, "0", FCVAR_ARCHIVE, "show a banner when you kill someone" );
++static CVAR_DEFINE_AUTO( cl_killbanner_time, "2.5", FCVAR_ARCHIVE, "kill banner duration in seconds" );
++static CVAR_DEFINE_AUTO( cl_killbanner_y, "0.72", FCVAR_ARCHIVE, "kill banner position, fraction of screen height" );
++static CVAR_DEFINE_AUTO( cl_killbanner_size, "1", FCVAR_ARCHIVE, "kill banner scale" );
++static CVAR_DEFINE_AUTO( cl_bullettracers, "0", FCVAR_ARCHIVE, "bullet tracers: 0 - off, 1 - own bullets, 2 - everyone" );
++static CVAR_DEFINE_AUTO( cl_bullettracers_color, "5", FCVAR_ARCHIVE, "0 - white, 1 - red, 2 - green, 3 - blue, 5 - yellow" );
++static CVAR_DEFINE_AUTO( cl_bullettracers_speed, "6000", FCVAR_ARCHIVE, "bullet tracer speed" );
++static CVAR_DEFINE_AUTO( cl_bullettracers_length, "0.6", FCVAR_ARCHIVE, "bullet tracer length, 0.1 - 1" );
++
++static CVAR_DEFINE_AUTO( cl_recoildot, "0", FCVAR_ARCHIVE, "show a dot where your last bullet went" );
++static CVAR_DEFINE_AUTO( cl_recoildot_size, "1", FCVAR_ARCHIVE, "recoil dot scale" );
++static CVAR_DEFINE_AUTO( cl_recoildot_time, "0.25", FCVAR_ARCHIVE, "recoil dot duration in seconds" );
++static CVAR_DEFINE_AUTO( cl_recoildot_color, "255 60 60", FCVAR_ARCHIVE, "recoil dot color, red green blue" );
++
++static CVAR_DEFINE_AUTO( r_saturation, "1", FCVAR_ARCHIVE, "color saturation of textures, 0 - gray, 1 - normal (GL only, applied on load)" );
++static CVAR_DEFINE_AUTO( r_picmip, "0", FCVAR_ARCHIVE, "reduce texture resolution, 0 - 3 (GL only, applied on load)" );
++
++static struct
++{
++	double time;
++	vec3_t point; // where the last own bullet went
++} recoildot;
++
++#define SPRAY_BULLETS 30
++#define SPRAY_WEAPONS 16
++#define SPRAY_GAP     0.35  // a longer pause starts a new spray
++
++typedef struct
++{
++	char  weapon[MAX_QPATH];
++	float offset[SPRAY_BULLETS][2]; // average of previous sprays
++	int   count[SPRAY_BULLETS];
++} spray_pattern_t;
++
++static CVAR_DEFINE_AUTO( cl_sprayguide, "0", FCVAR_ARCHIVE, "practice: show where to drag the crosshair while spraying (own server)" );
++
++static struct
++{
++	double time;                     // last bullet
++	char   weapon[MAX_QPATH];
++	int    bullets;
++	vec3_t eye, forward, right, up;  // aim of the first bullet
++	float  offset[SPRAY_BULLETS][2]; // of this spray, tangent of the angle
++
++	spray_pattern_t patterns[SPRAY_WEAPONS];
++	int             next_pattern;
++} spray;
++
++static CVAR_DEFINE_AUTO( cl_killfade, "0", FCVAR_ARCHIVE, "flash the screen on kill: 0 - off, 1 - whole screen, 2 - edges only" );
++static CVAR_DEFINE_AUTO( cl_killfade_color, "255 255 255", FCVAR_ARCHIVE, "kill fade color, red green blue" );
++static CVAR_DEFINE_AUTO( cl_killfade_hs_color, "255 60 60", FCVAR_ARCHIVE, "headshot kill fade color, red green blue" );
++static CVAR_DEFINE_AUTO( cl_killfade_alpha, "70", FCVAR_ARCHIVE, "kill fade strength, 0 - 200" );
++static CVAR_DEFINE_AUTO( cl_killfade_time, "0.35", FCVAR_ARCHIVE, "kill fade duration in seconds" );
++
++static CVAR_DEFINE_AUTO( cl_winmusic, "0", FCVAR_ARCHIVE, "play your music when your team wins or loses a round" );
++static CVAR_DEFINE_AUTO( cl_winmusic_volume, "0.8", FCVAR_ARCHIVE, "round music volume, 0 - 1" );
++
++static char winmusic_team; // 'T' - terrorist, 'C' - counter-terrorist, 0 - unknown
++
++static struct
++{
++	double   time;
++	qboolean headshot;
++} killfade;
++
++static struct
++{
++	double   time;
++	int      streak;
++	qboolean headshot[BANNER_MAX_PIPS];
++	qboolean last_headshot;
++	char     victim[MAX_QPATH];
++} banner;
++
++static struct
++{
++	int      shooter; // entity index of the event being run, 0 if none
++	qboolean has_origin;
++	vec3_t   origin;  // where bullets of this event start
++} tracer;
++
++/*
++==============================================================================
++
++BULLET TRACERS
++
++Client library traces every bullet from inside of its weapon event,
++so watch traces while an event is running.
++
++==============================================================================
++*/
++void CL_Tracers_BeginEvent( int entindex )
++{
++	tracer.shooter = entindex;
++	tracer.has_origin = false;
++}
++
++void CL_Tracers_EndEvent( void )
++{
++	tracer.shooter = 0;
++}
++
++static void CL_Tracers_Muzzle( int shooter, const vec3_t eye, vec3_t out )
++{
++	if( shooter == cl.playernum + 1 && !CL_IsThirdPerson( ))
++	{
++		vec3_t forward, right, up;
++
++		if( VectorDistance( clgame.viewent.attachment[0], eye ) < 100.0f )
++		{
++			VectorCopy( clgame.viewent.attachment[0], out );
++			return;
++		}
++
++		AngleVectors( cl.viewangles, forward, right, up );
++		VectorMA( eye, 20.0f, forward, out );
++		VectorMA( out, 5.0f, right, out );
++		VectorMA( out, -5.0f, up, out );
++		return;
++	}
++
++	// other players: roughly at weapon height
++	VectorCopy( eye, out );
++	out[2] -= 6.0f;
++}
++
++/*
++==============================================================================
++
++SPRAY GUIDE
++
++==============================================================================
++*/
++static spray_pattern_t *CL_Spray_Pattern( const char *weapon, qboolean create )
++{
++	for( int i = 0; i < SPRAY_WEAPONS; i++ )
++	{
++		if( !Q_strcmp( spray.patterns[i].weapon, weapon ))
++			return &spray.patterns[i];
++	}
++
++	if( !create )
++		return NULL;
++
++	spray_pattern_t *p = &spray.patterns[spray.next_pattern++ % SPRAY_WEAPONS];
++
++	memset( p, 0, sizeof( *p ));
++	Q_strncpy( p->weapon, weapon, sizeof( p->weapon ));
++
++	return p;
++}
++
++// remember finished spray, single shots teach nothing
++static void CL_Spray_Learn( void )
++{
++	if( spray.bullets < 4 )
++		return;
++
++	spray_pattern_t *p = CL_Spray_Pattern( spray.weapon, true );
++
++	for( int i = 0; i < spray.bullets && i < SPRAY_BULLETS; i++ )
++	{
++		p->count[i]++;
++
++		for( int j = 0; j < 2; j++ )
++			p->offset[i][j] += ( spray.offset[i][j] - p->offset[i][j] ) / p->count[i];
++	}
++}
++
++static void CL_Spray_Bullet( const float *start, const float *hit )
++{
++	const char *weapon = clgame.viewent.model ? clgame.viewent.model->name : "";
++	vec3_t dir;
++
++	if( !cl_sprayguide.value || !weapon[0] )
++		return;
++
++	if( host.realtime - spray.time > SPRAY_GAP || Q_strcmp( weapon, spray.weapon ))
++	{
++		CL_Spray_Learn();
++
++		spray.bullets = 0;
++		Q_strncpy( spray.weapon, weapon, sizeof( spray.weapon ));
++		VectorCopy( start, spray.eye );
++		AngleVectors( cl.viewangles, spray.forward, spray.right, spray.up );
++	}
++
++	spray.time = host.realtime;
++
++	if( spray.bullets >= SPRAY_BULLETS )
++		return;
++
++	// how far from the crosshair the bullet went
++	vec3_t forward, right, up;
++
++	AngleVectors( cl.viewangles, forward, right, up );
++	VectorSubtract( hit, start, dir );
++
++	const float depth = DotProduct( dir, forward );
++
++	if( depth < 1.0f )
++		return;
++
++	spray.offset[spray.bullets][0] = DotProduct( dir, right ) / depth;
++	spray.offset[spray.bullets][1] = DotProduct( dir, up ) / depth;
++	spray.bullets++;
++}
++
++// point where the crosshair has to be to send the bullet into the first target
++static qboolean CL_Spray_Project( const float *offset, int *x, int *y )
++{
++	vec3_t point, screen;
++
++	VectorMA( spray.eye, 1000.0f, spray.forward, point );
++	VectorMA( point, -1000.0f * offset[0], spray.right, point );
++	VectorMA( point, -1000.0f * offset[1], spray.up, point );
++
++	if( ref.dllFuncs.WorldToScreen( point, screen ))
++		return false;
++
++	*x = clgame.viewport[0] + clgame.viewport[2] * 0.5f * ( 1.0f + screen[0] );
++	*y = clgame.viewport[1] + clgame.viewport[3] * 0.5f * ( 1.0f - screen[1] );
++
++	return true;
++}
++
++static void SCR_KillBanner_Rect( float x, float y, float w, float h, const byte *color, int alpha );
++static void SCR_KillBanner_Diamond( int cx, int cy, int radius, const byte *color, int alpha );
++
++static void SCR_DrawSprayGuide( void )
++{
++	static const byte black[3] = { 0, 0, 0 };
++	static const byte white[3] = { 255, 255, 255 };
++	static const byte green[3] = { 60, 255, 90 };
++	static const byte yellow[3] = { 255, 210, 0 };
++	const int radius = Q_max( 2, (int)( refState.height * 0.005f ));
++	int x, y;
++
++	// practice only, it would be an unfair help on other servers
++	if( !cl_sprayguide.value || !SV_Active() || !spray.bullets || host.realtime - spray.time > 1.0 )
++		return;
++
++	const spray_pattern_t *p = CL_Spray_Pattern( spray.weapon, false );
++	const int next = Q_min( spray.bullets, SPRAY_BULLETS - 1 );
++
++	// the usual path of this weapon, if known
++	for( int i = 0; p && i < SPRAY_BULLETS && p->count[i]; i++ )
++	{
++		if( CL_Spray_Project( p->offset[i], &x, &y ))
++			SCR_KillBanner_Rect( x - radius / 2, y - radius / 2, radius, radius, white, 150 );
++	}
++
++	// path of this spray
++	for( int i = 0; i < spray.bullets; i++ )
++	{
++		if( CL_Spray_Project( spray.offset[i], &x, &y ))
++			SCR_KillBanner_Rect( x - radius / 2, y - radius / 2, radius, radius, yellow, 220 );
++	}
++
++	// drag the crosshair here
++	const float *target = p && p->count[next] ? p->offset[next] : spray.offset[spray.bullets - 1];
++
++	if( CL_Spray_Project( target, &x, &y ))
++	{
++		SCR_KillBanner_Diamond( x, y, radius + 3, black, 180 );
++		SCR_KillBanner_Diamond( x, y, radius + 1, green, 255 );
++	}
++}
++
++static void CL_SprayReset_f( void )
++{
++	memset( &spray, 0, sizeof( spray ));
++	Con_Printf( "learned spray patterns removed\n" );
++}
++
++void CL_Tracers_Trace( const float *start, const float *end, const float *hit )
++{
++	vec3_t muzzle, dir, vel;
++
++	if( !tracer.shooter )
++		return;
++
++	if( VectorDistance( start, end ) < TRACER_MIN_DISTANCE )
++		return;
++
++	// all pellets start at the same point, traces from other points
++	// are wall penetration checks
++	if( !tracer.has_origin )
++	{
++		VectorCopy( start, tracer.origin );
++		tracer.has_origin = true;
++
++		if( tracer.shooter == cl.playernum + 1 )
++		{
++			VectorCopy( hit, recoildot.point );
++			recoildot.time = host.realtime;
++			CL_Spray_Bullet( start, hit );
++		}
++	}
++	else if( !VectorCompare( start, tracer.origin ))
++		return;
++
++	if( !cl_bullettracers.value )
++		return;
++
++	if( cl_bullettracers.value < 2.0f && tracer.shooter != cl.playernum + 1 )
++		return;
++
++	CL_Tracers_Muzzle( tracer.shooter, start, muzzle );
++	VectorSubtract( hit, muzzle, dir );
++
++	float len = VectorLength( dir );
++	if( len < 64.0f )
++		return;
++
++	VectorScale( dir, 1.0f / len, dir );
++	VectorMA( muzzle, 24.0f, dir, muzzle ); // don't cover the camera
++	len -= 24.0f;
++
++	float speed = bound( 1000.0f, cl_bullettracers_speed.value, 30000.0f );
++	VectorScale( dir, speed, vel );
++
++	R_UserTracerParticle( muzzle, vel, len / speed, bound( 0, (int)cl_bullettracers_color.value, 11 ),
++		bound( 0.1f, cl_bullettracers_length.value, 1.0f ), 0, NULL );
++}
++
++/*
++==============================================================================
++
++KILL BANNER
++
++==============================================================================
++*/
++static void SCR_KillBanner_Add( int victim, qboolean headshot )
++{
++	banner.streak++;
++	banner.time = host.realtime;
++	banner.last_headshot = headshot;
++	killfade.time = host.realtime;
++	killfade.headshot = headshot;
++
++	if( banner.streak > BANNER_MAX_PIPS )
++	{
++		memmove( banner.headshot, banner.headshot + 1, sizeof( banner.headshot[0] ) * ( BANNER_MAX_PIPS - 1 ));
++		banner.headshot[BANNER_MAX_PIPS - 1] = headshot;
++	}
++	else banner.headshot[banner.streak - 1] = headshot;
++
++	if( victim >= 1 && victim <= MAX_CLIENTS )
++		Q_strncpy( banner.victim, cl.players[victim - 1].name, sizeof( banner.victim ));
++	else banner.victim[0] = 0;
++}
++
++static void CL_WinMusic_Play( qboolean win )
++{
++	const char *base = win ? "winmusic/win" : "winmusic/lose";
++	static const char *const extensions[] = { "mp3", "wav" };
++
++	for( int i = 0; i < ARRAYSIZE( extensions ); i++ )
++	{
++		char name[MAX_QPATH], path[MAX_QPATH];
++
++		Q_snprintf( name, sizeof( name ), "%s.%s", base, extensions[i] );
++		Q_snprintf( path, sizeof( path ), "sound/%s", name );
++
++		// stays silent if the player didn't add the file
++		if( FS_FileExists( path, false ))
++		{
++			S_StartLocalSound( name, bound( 0.0f, cl_winmusic_volume.value, 1.0f ), false );
++			return;
++		}
++	}
++
++	Con_DPrintf( "no sound/%s.mp3 or .wav\n", base );
++}
++
++static void CL_WinMusic_UserMessage( const char *name, const byte *buf, int size )
++{
++	char text[32];
++
++	if( size < 3 )
++		return;
++
++	// both messages are a byte followed by a string
++	Q_strncpy( text, (const char *)buf + 1, Q_min( sizeof( text ), (size_t)size ));
++
++	if( !Q_strcmp( name, "TeamInfo" ))
++	{
++		if( buf[0] == cl.playernum + 1 )
++			winmusic_team = !Q_strcmp( text, "TERRORIST" ) ? 'T' : !Q_strcmp( text, "CT" ) ? 'C' : 0;
++	}
++	else if( !Q_strcmp( name, "SendAudio" ) && cl_winmusic.value && winmusic_team )
++	{
++		if( !Q_strcmp( text, "%!MRAD_terwin" ))
++			CL_WinMusic_Play( winmusic_team == 'T' );
++		else if( !Q_strcmp( text, "%!MRAD_ctwin" ))
++			CL_WinMusic_Play( winmusic_team == 'C' );
++	}
++}
++
++static void CL_WinMusic_Test_f( void )
++{
++	CL_WinMusic_Play( !( Cmd_Argc() == 2 && !Q_stricmp( Cmd_Argv( 1 ), "lose" )));
++}
++
++static void SCR_KillBanner_Reset( void )
++{
++	banner.streak = 0;
++	banner.time = 0.0;
++}
++
++void CL_KillBanner_UserMessage( const char *name, const byte *buf, int size )
++{
++	CL_WinMusic_UserMessage( name, buf, size );
++
++	if( !Q_strcmp( name, "ResetHUD" ))
++	{
++		// sent on every spawn, count kills per life
++		SCR_KillBanner_Reset();
++	}
++	else if( !Q_strcmp( name, "DeathMsg" ) && size >= 2 )
++	{
++		const int self = cl.playernum + 1;
++		const int killer = buf[0];
++		const int victim = buf[1];
++
++		if( victim == self )
++		{
++			SCR_KillBanner_Reset();
++		}
++		else if( killer == self )
++		{
++			// only Counter-Strike sends headshot flag here
++			qboolean cs = !Q_stricmp( GI->gamefolder, "cstrike" ) || !Q_stricmp( GI->gamefolder, "czero" );
++
++			SCR_KillBanner_Add( victim, cs && size >= 3 && buf[2] != 0 );
++		}
++	}
++}
++
++static void SCR_KillBanner_Rect( float x, float y, float w, float h, const byte *color, int alpha )
++{
++	ref.dllFuncs.FillRGBA( kRenderTransTexture, x, y, w, h, color[0], color[1], color[2], alpha );
++}
++
++static void SCR_KillBanner_Diamond( int cx, int cy, int radius, const byte *color, int alpha )
++{
++	// every rectangle is a separate draw call, which is slow on phones,
++	// so build it from a few strips instead of single pixel rows
++	const int size = radius * 2 + 1;
++	const int strips = Q_min( size, 11 );
++
++	for( int i = 0; i < strips; i++ )
++	{
++		const int top = size * i / strips - radius;
++		const int bottom = size * ( i + 1 ) / strips - radius;
++		const int half = radius - abs(( top + bottom - 1 ) / 2 );
++
++		SCR_KillBanner_Rect( cx - half, cy + top, half * 2 + 1, bottom - top, color, alpha );
++	}
++}
++
++static void SCR_KillBanner_Text( int cx, int y, const char *text, const byte *color, int alpha )
++{
++	int width, height;
++	rgba_t rgba;
++
++	Con_DrawStringLen( text, &width, &height );
++	MakeRGBA( rgba, color[0], color[1], color[2], alpha );
++	Con_DrawString( cx - width / 2, y, text, rgba );
++}
++
++void SCR_DrawKillBanner( void )
++{
++	static const byte black[3] = { 0, 0, 0 };
++	static const byte white[3] = { 235, 235, 235 };
++	static const byte red[3] = { 255, 80, 60 };
++	static const byte gold[3] = { 255, 200, 40 };
++	char text[64];
++	int text_width, text_height;
++
++	if( cls.state != ca_active || !cl_killbanner.value || cl.background || !banner.streak )
++		return;
++
++	const float duration = bound( 0.5f, cl_killbanner_time.value, 10.0f );
++	const float age = host.realtime - banner.time;
++
++	if( age < 0.0f || age > duration )
++		return;
++
++	// quick ease out when it appears, fade at the end
++	float appear = bound( 0.0f, age / 0.2f, 1.0f );
++	appear = 1.0f - ( 1.0f - appear ) * ( 1.0f - appear ) * ( 1.0f - appear );
++	const float fade = bound( 0.0f, ( duration - age ) / 0.4f, 1.0f ) * appear;
++
++	const float unit = refState.height * 0.01f * bound( 0.3f, cl_killbanner_size.value, 3.0f );
++	const int cx = refState.width / 2;
++	const int cy = refState.height * bound( 0.0f, cl_killbanner_y.value, 1.0f ) + ( 1.0f - appear ) * unit * 3.0f;
++	const qboolean ace = banner.streak >= BANNER_MAX_PIPS;
++	const byte *accent = ace ? gold : banner.last_headshot ? red : white;
++
++	// dark backdrop, three layers give soft edges
++	for( int i = 0; i < 3; i++ )
++	{
++		float half = unit * ( 22.0f - i * 5.0f ) * appear;
++
++		SCR_KillBanner_Rect( cx - half, cy - unit * 3.5f, half * 2.0f, unit * 7.0f, black, 60 * fade );
++	}
++
++	// one diamond for each kill, the newest one pops in
++	const int pips = Q_min( banner.streak, BANNER_MAX_PIPS );
++	const float spacing = unit * 5.0f;
++
++	for( int i = 0; i < pips; i++ )
++	{
++		const int x = cx + ( i - ( pips - 1 ) * 0.5f ) * spacing;
++		const float pop = i == pips - 1 ? 1.0f + ( 1.0f - appear ) * 1.2f : 1.0f;
++		const int radius = Q_max( 2, (int)( unit * 2.0f * pop ));
++		const byte *color = ace ? gold : banner.headshot[i] ? red : white;
++
++		SCR_KillBanner_Diamond( x, cy, radius + Q_max( 1, (int)( unit * 0.4f )), black, 180 * fade );
++		SCR_KillBanner_Diamond( x, cy, radius, color, 255 * fade );
++	}
++
++	const float line = unit * 16.0f * appear;
++	SCR_KillBanner_Rect( cx - line, cy + unit * 3.5f, line * 2.0f, Q_max( 1.0f, unit * 0.4f ), accent, 255 * fade );
++
++	if( ace )
++		Q_strncpy( text, "ACE", sizeof( text ));
++	else if( banner.streak > 1 )
++		Q_snprintf( text, sizeof( text ), "%i KILLS%s", banner.streak, banner.last_headshot ? " - HEADSHOT" : "" );
++	else Q_strncpy( text, banner.last_headshot ? "HEADSHOT" : "KILL", sizeof( text ));
++
++	Con_DrawStringLen( text, &text_width, &text_height );
++
++	const int text_y = cy + unit * 4.5f;
++	SCR_KillBanner_Text( cx, text_y, text, accent, 255 * fade );
++
++	if( banner.victim[0] )
++		SCR_KillBanner_Text( cx, text_y + text_height, banner.victim, white, 200 * fade );
++}
++
++/*
++==============================================================================
++
++RECOIL DOT
++
++==============================================================================
++*/
++void SCR_DrawRecoilDot( void )
++{
++	static const byte black[3] = { 0, 0, 0 };
++	int r = 255, g = 60, b = 60;
++	vec3_t screen;
++
++	if( cls.state == ca_active && !cl.background && cl.local.health > 0 && !CL_IsThirdPerson( ))
++		SCR_DrawSprayGuide();
++
++	if( cls.state != ca_active || !cl_recoildot.value || cl.background || !recoildot.time )
++		return;
++
++	if( cl.local.health <= 0 || cl.viewentity != cl.playernum + 1 || CL_IsThirdPerson( ))
++		return;
++
++	const float duration = bound( 0.05f, cl_recoildot_time.value, 2.0f );
++	const float age = host.realtime - recoildot.time;
++
++	if( age < 0.0f || age > duration )
++		return;
++
++	if( ref.dllFuncs.WorldToScreen( recoildot.point, screen ))
++		return; // behind the camera
++
++	const int x = clgame.viewport[0] + clgame.viewport[2] * 0.5f * ( 1.0f + screen[0] );
++	const int y = clgame.viewport[1] + clgame.viewport[3] * 0.5f * ( 1.0f - screen[1] );
++	const int radius = Q_max( 2, (int)( refState.height * 0.006f * bound( 0.3f, cl_recoildot_size.value, 5.0f )));
++	const float fade = bound( 0.0f, ( duration - age ) / ( duration * 0.4f ), 1.0f );
++	byte color[3];
++
++	sscanf( cl_recoildot_color.string, "%d %d %d", &r, &g, &b );
++	color[0] = bound( 0, r, 255 );
++	color[1] = bound( 0, g, 255 );
++	color[2] = bound( 0, b, 255 );
++
++	SCR_KillBanner_Diamond( x, y, radius + 2, black, 160 * fade );
++	SCR_KillBanner_Diamond( x, y, radius, color, 255 * fade );
++}
++
++/*
++==============================================================================
++
++VIEWMODEL PRESETS
++
++==============================================================================
++*/
++static void CL_ViewmodelPresetPos_f( void )
++{
++	// CS2 presets. Its viewmodel_fov 60 is the normal size, which is 90 here,
++	// so 54 and 68 are converted to 83 and 99
++	static const struct
++	{
++		const char *name;
++		float fov, x, y, z;
++	} presets[] =
++	{
++	{ "Default", 0.0f,  0.0f, 0.0f,  0.0f },
++	{ "Desktop", 90.0f, 1.0f, 1.0f, -1.0f },
++	{ "Couch",   83.0f, 0.0f, 0.0f,  0.0f },
++	{ "Classic", 99.0f, 2.5f, 0.0f, -1.5f },
++	};
++	const int i = Cmd_Argc() == 2 ? Q_atoi( Cmd_Argv( 1 )) : -1;
++
++	if( i < 0 || i >= ARRAYSIZE( presets ))
++	{
++		Con_Printf( S_USAGE "viewmodel_presetpos <0 - default, 1 - desktop, 2 - couch, 3 - classic>\n" );
++		return;
++	}
++
++	Cvar_SetValue( "viewmodel_fov", presets[i].fov );
++	Cvar_SetValue( "viewmodel_offset_x", presets[i].x );
++	Cvar_SetValue( "viewmodel_offset_y", presets[i].y );
++	Cvar_SetValue( "viewmodel_offset_z", presets[i].z );
++	Con_Printf( "viewmodel preset: %s\n", presets[i].name );
++}
++
++/*
++==============================================================================
++
++GRAPHICS PRESETS
++
++==============================================================================
++*/
++static void CL_GfxPreset_f( void )
++{
++	static const char *const names[4] = { "high", "normal", "fast", "potato" };
++	static const struct
++	{
++		const char *name;
++		float value[4];
++	} settings[] =
++	{
++	{ "r_picmip",              { 0,   0,   1,   2 } },
++	{ "gl_anisotropy",         { 16,  8,   2,   0 } },
++	{ "gl_texture_nearest",    { 0,   0,   0,   1 } },
++	{ "r_detailtextures",      { 1,   1,   0,   0 } },
++	{ "mp_decals",             { 600, 300, 100, 20 } },
++	{ "cl_himodels",           { 1,   1,   0,   0 } },
++	{ "cl_weather",            { 2,   1,   0,   0 } },
++	{ "r_ripple",              { 1,   0,   0,   0 } },
++	{ "cl_lightstyle_lerping", { 1,   0,   0,   0 } },
++	};
++	int preset = -1;
++
++	for( int i = 0; Cmd_Argc() == 2 && i < 4; i++ )
++	{
++		if( !Q_stricmp( Cmd_Argv( 1 ), names[i] ))
++			preset = i;
++	}
++
++	if( preset < 0 )
++	{
++		Con_Printf( S_USAGE "gfx_preset <high|normal|fast|potato>\n" );
++		return;
++	}
++
++	for( int i = 0; i < ARRAYSIZE( settings ); i++ )
++	{
++		// some of them belong to renderer or game library and may not exist
++		if( Cvar_FindVar( settings[i].name ))
++			Cvar_SetValue( settings[i].name, settings[i].value[preset] );
++	}
++
++	Con_Printf( "graphics preset: %s (restart the game to reload textures)\n", names[preset] );
++}
++
++/*
++==============================================================================
++
++KILL FADE
++
++==============================================================================
++*/
++void SCR_DrawKillFade( void )
++{
++	int r = 255, g = 255, b = 255;
++	byte color[3];
++
++	if( cls.state != ca_active || !cl_killfade.value || cl.background || !killfade.time )
++		return;
++
++	const float duration = bound( 0.05f, cl_killfade_time.value, 3.0f );
++	const float age = host.realtime - killfade.time;
++
++	if( age < 0.0f || age > duration )
++		return;
++
++	sscanf( killfade.headshot ? cl_killfade_hs_color.string : cl_killfade_color.string, "%d %d %d", &r, &g, &b );
++	color[0] = bound( 0, r, 255 );
++	color[1] = bound( 0, g, 255 );
++	color[2] = bound( 0, b, 255 );
++
++	const float alpha = bound( 0.0f, cl_killfade_alpha.value, 200.0f ) * ( 1.0f - age / duration );
++	const float w = refState.width, h = refState.height;
++
++	if( cl_killfade.value < 2.0f )
++	{
++		SCR_KillBanner_Rect( 0, 0, w, h, color, alpha );
++		return;
++	}
++
++	// frames inside of each other, strongest at the border
++	const int steps = 8;
++	const float step = h * 0.02f;
++
++	for( int i = 0; i < steps; i++ )
++	{
++		const float in = step * i;
++		const int a = Q_min( 255.0f, alpha * 2.0f ) * ( steps - i ) / steps;
++
++		SCR_KillBanner_Rect( in, in, w - in * 2.0f, step, color, a );
++		SCR_KillBanner_Rect( in, h - in - step, w - in * 2.0f, step, color, a );
++		SCR_KillBanner_Rect( in, in + step, step, h - ( in + step ) * 2.0f, color, a );
++		SCR_KillBanner_Rect( w - in - step, in + step, step, h - ( in + step ) * 2.0f, color, a );
++	}
++}
++
++static void SCR_KillBanner_Test_f( void )
++{
++	if( banner.streak >= BANNER_MAX_PIPS )
++		SCR_KillBanner_Reset();
++
++	SCR_KillBanner_Add( 0, banner.streak == 2 );
++}
++
++void CL_CS2FX_Init( void )
++{
++	Cvar_RegisterVariable( &cl_killbanner );
++	Cvar_RegisterVariable( &cl_killbanner_time );
++	Cvar_RegisterVariable( &cl_killbanner_y );
++	Cvar_RegisterVariable( &cl_killbanner_size );
++	Cvar_RegisterVariable( &cl_bullettracers );
++	Cvar_RegisterVariable( &cl_bullettracers_color );
++	Cvar_RegisterVariable( &cl_bullettracers_speed );
++	Cvar_RegisterVariable( &cl_bullettracers_length );
++	Cvar_RegisterVariable( &cl_sprayguide );
++	Cmd_AddRestrictedCommand( "sprayguide_reset", CL_SprayReset_f, "forget learned spray patterns" );
++	Cvar_RegisterVariable( &cl_recoildot );
++	Cvar_RegisterVariable( &cl_recoildot_size );
++	Cvar_RegisterVariable( &cl_recoildot_time );
++	Cvar_RegisterVariable( &cl_recoildot_color );
++	Cmd_AddCommand( "viewmodel_presetpos", CL_ViewmodelPresetPos_f, "apply CS2-like viewmodel preset" );
++	CL_FXPractice_Init();
++	CL_FXMenu_Init();
++	CL_FXTeam_Init();
++	CL_FXRank_Init();
++	CL_FXBuy_Init();
++	CL_FXPerf_Init();
++	CL_FXCross_Init();
++	CL_FXHud_Init();
++	CL_FXInspect_Init();
++	CL_FXServers_Init();
++	Cvar_RegisterVariable( &r_saturation );
++	Cvar_RegisterVariable( &cl_killfade );
++	Cvar_RegisterVariable( &cl_winmusic );
++	Cvar_RegisterVariable( &cl_winmusic_volume );
++	Cmd_AddCommand( "winmusic_test", CL_WinMusic_Test_f, "play round music, add \"lose\" for the losing one" );
++	Cvar_RegisterVariable( &cl_killfade_color );
++	Cvar_RegisterVariable( &cl_killfade_hs_color );
++	Cvar_RegisterVariable( &cl_killfade_alpha );
++	Cvar_RegisterVariable( &cl_killfade_time );
++	Cvar_RegisterVariable( &r_picmip );
++	Cmd_AddCommand( "gfx_preset", CL_GfxPreset_f, "set graphics quality: high, normal, fast, potato" );
++	Cmd_AddCommand( "killbanner_test", SCR_KillBanner_Test_f, "preview the kill banner" );
++}
+diff --git a/engine/client/cl_events.c b/engine/client/cl_events.c
+index 245b8f7..5243f2f 100644
+--- a/engine/client/cl_events.c
++++ b/engine/client/cl_events.c
+@@ -228,7 +228,9 @@ static qboolean CL_FireEvent( event_info_t *ei, int slot )
+ 			if( ev->func )
+ 			{
+ 				CL_DescribeEvent( ei, slot );
++				CL_Tracers_BeginEvent( ei->args.entindex );
+ 				ev->func( &ei->args );
++				CL_Tracers_EndEvent();
+ 				return true;
+ 			}
+ 
+diff --git a/engine/client/cl_fxbuy.c b/engine/client/cl_fxbuy.c
+new file mode 100644
+index 0000000..6f361a4
+--- /dev/null
++++ b/engine/client/cl_fxbuy.c
+@@ -0,0 +1,341 @@
++/*
++cl_fxbuy.c - buy menu in the style of CS2
++
++Only sends usual buy commands of the game, so it works on any server.
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++*/
++
++#include "common.h"
++#include "client.h"
++
++#define COLUMNS 5
++#define ROWS    7
++
++// who can buy, same numbers as CL_Team_Side
++#define ANY 0
++#define CT  1
++#define TER 2
++
++typedef struct
++{
++	const char *name;
++	const char *command;
++	int        price; // 0 - depends on weapon
++	int        side;
++} buy_item_t;
++
++static const char *const column_names[COLUMNS] = { "TRANG BI", "SUNG LUC", "TAM TRUNG", "SUNG TRUONG", "LUU DAN" };
++
++// items of the other team are skipped
++static const buy_item_t items[COLUMNS][10] =
++{
++{
++	{ "Giap", "vest", 650, ANY },
++	{ "Giap + Mu", "vesthelm", 1000, ANY },
++	{ "Kit go bom", "defuser", 200, CT },
++	{ "Kinh dem", "nvgs", 1250, ANY },
++	{ "Dan chinh", "primammo", 0, ANY },
++	{ "Dan phu", "secammo", 0, ANY },
++},
++{
++	{ "Glock", "glock", 400, ANY },
++	{ "USP", "usp", 500, ANY },
++	{ "P228", "p228", 600, ANY },
++	{ "Deagle", "deagle", 650, ANY },
++	{ "Elite", "elites", 800, TER },
++	{ "FiveSeven", "fn57", 750, CT },
++},
++{
++	{ "MAC-10", "mac10", 1400, TER },
++	{ "TMP", "tmp", 1250, CT },
++	{ "MP5", "mp5", 1500, ANY },
++	{ "UMP45", "ump45", 1700, ANY },
++	{ "P90", "p90", 2350, ANY },
++	{ "M3", "m3", 1700, ANY },
++	{ "XM1014", "xm1014", 3000, ANY },
++	{ "M249", "m249", 5750, ANY },
++},
++{
++	{ "Galil", "galil", 2000, TER },
++	{ "Famas", "famas", 2250, CT },
++	{ "AK-47", "ak47", 2500, TER },
++	{ "M4A1", "m4a1", 3100, CT },
++	{ "SG552", "sg552", 3500, TER },
++	{ "AUG", "aug", 3500, CT },
++	{ "Scout", "scout", 2750, ANY },
++	{ "AWP", "awp", 4750, ANY },
++	{ "G3SG1", "g3sg1", 5000, TER },
++	{ "SG550", "sg550", 4200, CT },
++},
++{
++	{ "HE", "hegren", 300, ANY },
++	{ "Flash", "flash", 200, ANY },
++	{ "Smoke", "sgren", 300, ANY },
++},
++};
++
++static CVAR_DEFINE_AUTO( cl_buymenu_button, "0", FCVAR_ARCHIVE, "show a button which opens the buy menu" );
++
++static struct
++{
++	qboolean open;
++	int      servercount;
++	int      money; // -1 - unknown
++
++	const buy_item_t *last; // for highlight
++	double           last_time;
++} buy = { .money = -1 };
++
++static void CL_Buy_CheckServer( void )
++{
++	if( buy.servercount == cl.servercount )
++		return;
++
++	buy.servercount = cl.servercount;
++	buy.money = -1;
++	buy.open = false;
++}
++
++void CL_Buy_UserMessage( const char *name, const byte *buf, int size )
++{
++	if( Q_strcmp( name, "Money" ) || size < 4 )
++		return;
++
++	CL_Buy_CheckServer();
++	buy.money = (int)((uint)buf[0] | (uint)buf[1] << 8 | (uint)buf[2] << 16 | (uint)buf[3] << 24 );
++}
++
++// returns n-th item of column which can be bought by this team
++static const buy_item_t *CL_Buy_Item( int column, int row, int side )
++{
++	for( int i = 0; i < ARRAYSIZE( items[0] ) && items[column][i].name; i++ )
++	{
++		const buy_item_t *item = &items[column][i];
++
++		if( item->side != ANY && side && item->side != side )
++			continue;
++
++		if( !row-- )
++			return item;
++	}
++
++	return NULL;
++}
++
++static int CL_Buy_Rows( int side )
++{
++	// spectators see everything
++	return side ? ROWS : (int)ARRAYSIZE( items[0] );
++}
++
++// position of an item, row -1 is the title of column
++static void CL_Buy_Cell( int column, int row, int rows, float *x, float *y, float *w, float *h )
++{
++	*w = refState.width * 0.88f / COLUMNS;
++	*h = refState.height * 0.66f / rows;
++	*x = refState.width * 0.06f + column * *w;
++	*y = refState.height * 0.19f + row * *h;
++}
++
++static void CL_Buy_CloseRect( float *x, float *y, float *w, float *h )
++{
++	*x = refState.width * 0.38f;
++	*y = refState.height * 0.86f;
++	*w = refState.width * 0.24f;
++	*h = refState.height * 0.09f;
++}
++
++static void CL_Buy_ButtonRect( float *x, float *y, float *w, float *h )
++{
++	*x = refState.width * 0.01f;
++	*y = refState.height * 0.33f;
++	*w = refState.width * 0.08f;
++	*h = refState.height * 0.08f;
++}
++
++static qboolean CL_Buy_Inside( float px, float py, float x, float y, float w, float h )
++{
++	return px >= x && px < x + w && py >= y && py < y + h;
++}
++
++static qboolean CL_Buy_Available( void )
++{
++	return cls.state == ca_active && !cl.background && cl.local.health > 0;
++}
++
++// returns true if the touch was used by menu and must not reach other buttons
++qboolean CL_Buy_Press( float px, float py )
++{
++	float x, y, w, h;
++
++	CL_Buy_CheckServer();
++
++	if( cls.key_dest != key_game || !CL_Buy_Available( ))
++		return false;
++
++	if( !buy.open )
++	{
++		CL_Buy_ButtonRect( &x, &y, &w, &h );
++
++		if( !cl_buymenu_button.value || !CL_Buy_Inside( px, py, x, y, w, h ))
++			return false;
++
++		buy.open = true;
++		return true;
++	}
++
++	CL_Buy_CloseRect( &x, &y, &w, &h );
++
++	if( CL_Buy_Inside( px, py, x, y, w, h ))
++	{
++		buy.open = false;
++		return true;
++	}
++
++	const int side = CL_Team_Side( cl.playernum + 1 );
++	const int rows = CL_Buy_Rows( side );
++
++	for( int column = 0; column < COLUMNS; column++ )
++	{
++		for( int row = 0; row < rows; row++ )
++		{
++			const buy_item_t *item = CL_Buy_Item( column, row, side );
++
++			CL_Buy_Cell( column, row, rows, &x, &y, &w, &h );
++
++			if( item && CL_Buy_Inside( px, py, x, y, w, h ))
++			{
++				// "cmd" sends it right to the server
++				Cbuf_AddTextf( "cmd %s\n", item->command );
++				buy.last = item;
++				buy.last_time = host.realtime;
++				return true;
++			}
++		}
++	}
++
++	// don't shoot or move through the panel
++	return CL_Buy_Inside( px, py, refState.width * 0.05f, refState.height * 0.08f, refState.width * 0.9f, refState.height * 0.88f );
++}
++
++static void SCR_Buy_Rect( float x, float y, float w, float h, int r, int g, int b, int a )
++{
++	ref.dllFuncs.FillRGBA( kRenderTransTexture, x, y, w, h, r, g, b, a );
++}
++
++static void SCR_Buy_Text( float x, float y, const char *text, int r, int g, int b )
++{
++	rgba_t color;
++
++	MakeRGBA( color, r, g, b, 255 );
++	Con_DrawString( x, y, text, color );
++}
++
++static void SCR_Buy_Center( float x, float y, float w, float h, const char *text, int r, int g, int b )
++{
++	int width, height;
++
++	Con_DrawStringLen( text, &width, &height );
++	SCR_Buy_Text( x + ( w - width ) / 2, y + ( h - height ) / 2, text, r, g, b );
++}
++
++void SCR_DrawBuyMenu( void )
++{
++	float x, y, w, h;
++	char text[32];
++	int line;
++
++	CL_Buy_CheckServer();
++
++	if( !CL_Buy_Available( ))
++	{
++		buy.open = false;
++		return;
++	}
++
++	if( cls.key_dest != key_game )
++		return;
++
++	if( !buy.open )
++	{
++		if( cl_buymenu_button.value )
++		{
++			CL_Buy_ButtonRect( &x, &y, &w, &h );
++			SCR_Buy_Rect( x, y, w, h, 0, 0, 0, 150 );
++			SCR_Buy_Center( x, y, w, h, "$ MUA", 120, 230, 90 );
++		}
++		return;
++	}
++
++	const int side = CL_Team_Side( cl.playernum + 1 );
++	const int rows = CL_Buy_Rows( side );
++
++	Con_DrawStringLen( "A", NULL, &line );
++
++	SCR_Buy_Rect( refState.width * 0.05f, refState.height * 0.08f, refState.width * 0.9f, refState.height * 0.88f, 15, 18, 22, 225 );
++
++	if( buy.money >= 0 )
++		Q_snprintf( text, sizeof( text ), "$%i", buy.money );
++	else Q_strncpy( text, "$ ?", sizeof( text ));
++	SCR_Buy_Text( refState.width * 0.07f, refState.height * 0.095f, text, 120, 230, 90 );
++
++	for( int column = 0; column < COLUMNS; column++ )
++	{
++		CL_Buy_Cell( column, 0, rows, &x, &y, &w, &h );
++		SCR_Buy_Center( x, y - line * 2, w, line * 2, column_names[column], 255, 180, 0 );
++
++		for( int row = 0; row < rows; row++ )
++		{
++			const buy_item_t *item = CL_Buy_Item( column, row, side );
++
++			if( !item )
++				continue;
++
++			CL_Buy_Cell( column, row, rows, &x, &y, &w, &h );
++
++			const qboolean cheap = buy.money < 0 || buy.money >= item->price;
++			const qboolean pressed = item == buy.last && host.realtime - buy.last_time < 0.25;
++			const int shade = pressed ? 120 : cheap ? 55 : 32;
++
++			SCR_Buy_Rect( x + 3, y + 3, w - 6, h - 6, shade, shade, shade + 8, 235 );
++
++			const float half = item->price ? ( h - 6 ) / 2 : h - 6;
++
++			SCR_Buy_Center( x, y + 3, w, half, item->name, cheap ? 245 : 120, cheap ? 245 : 120, cheap ? 245 : 120 );
++
++			if( item->price )
++			{
++				Q_snprintf( text, sizeof( text ), "$%i", item->price );
++				SCR_Buy_Center( x, y + 3 + half, w, half, text, cheap ? 120 : 200, cheap ? 230 : 80, cheap ? 90 : 70 );
++			}
++		}
++	}
++
++	CL_Buy_CloseRect( &x, &y, &w, &h );
++	SCR_Buy_Rect( x, y, w, h, 120, 45, 40, 235 );
++	SCR_Buy_Center( x, y, w, h, "DONG", 255, 255, 255 );
++}
++
++static void CL_BuyMenu_f( void )
++{
++	CL_Buy_CheckServer();
++	buy.open = !buy.open;
++
++	if( buy.open && !Cvar_VariableInteger( "touch_enable" ))
++		Con_Printf( "set touch_enable 1 to buy by touching\n" );
++}
++
++void CL_FXBuy_Init( void )
++{
++	Cvar_RegisterVariable( &cl_buymenu_button );
++	Cmd_AddRestrictedCommand( "fx_buymenu", CL_BuyMenu_f, "open or close the buy menu" );
++}
+diff --git a/engine/client/cl_fxcross.c b/engine/client/cl_fxcross.c
+new file mode 100644
+index 0000000..3c54608
+--- /dev/null
++++ b/engine/client/cl_fxcross.c
+@@ -0,0 +1,373 @@
++/*
++cl_fxcross.c - extras for the enhanced crosshair of the game
++
++Crosshair itself is drawn by game library from xhair_* settings,
++here are presets, share codes, colors and teammate warning.
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++*/
++
++#include "common.h"
++#include "client.h"
++#include "pm_defs.h"
++
++static CVAR_DEFINE_AUTO( cl_teamwarn, "0", FCVAR_ARCHIVE, "warn when crosshair is on a teammate" );
++
++static CVAR_DEFINE_AUTO( cl_xhair_circle, "0", FCVAR_ARCHIVE, "circle crosshair, value is its size, 0 - off" );
++
++// order of values in share code, separated by "_" because comma splits command arguments
++static const char *const fields[] =
++{
++	"xhair_gap", "xhair_size", "xhair_thick", "xhair_pad", "xhair_dot", "xhair_t",
++	"xhair_dynamic_move", "xhair_dynamic_scale", "xhair_additive", "xhair_gap_useweaponvalue",
++};
++
++static qboolean CL_Cross_Available( void )
++{
++	if( Cvar_FindVar( "xhair_enable" ))
++		return true;
++
++	Con_Printf( "join a game first, crosshair settings belong to the game library\n" );
++	return false;
++}
++
++static void CL_Cross_PrintCode( void )
++{
++	char code[256] = "";
++	int color[4] = { 0, 255, 0, 255 };
++	int len;
++
++	sscanf( Cvar_VariableString( "xhair_color" ), "%d %d %d %d", &color[0], &color[1], &color[2], &color[3] );
++
++	len = Q_snprintf( code, sizeof( code ), "FX" );
++
++	for( int i = 0; i < ARRAYSIZE( fields ); i++ )
++		len += Q_snprintf( code + len, sizeof( code ) - len, "_%g", Cvar_VariableValue( fields[i] ));
++
++	Q_snprintf( code + len, sizeof( code ) - len, "_%i_%i_%i_%i", color[0], color[1], color[2], color[3] );
++	Con_Printf( "crosshair code: %s\n", code );
++}
++
++static void CL_XhairCode_f( void )
++{
++	float value[ARRAYSIZE( fields ) + 4];
++	const char *p;
++	char text[64];
++	int count = 0;
++
++	if( !CL_Cross_Available( ))
++		return;
++
++	if( Cmd_Argc() < 2 )
++	{
++		CL_Cross_PrintCode();
++		return;
++	}
++
++	p = Cmd_Argv( 1 );
++
++	if( !Q_strncmp( p, "FX", 2 ))
++	{
++		for( p += 2; *p == '_' && count < ARRAYSIZE( value ); count++ )
++		{
++			char *end;
++
++			value[count] = strtod( p + 1, &end );
++
++			if( end == p + 1 )
++				break;
++
++			p = end;
++		}
++	}
++
++	if( count != ARRAYSIZE( value ) || *p )
++	{
++		Con_Printf( "bad crosshair code, type xhair_code to see how it looks\n" );
++		return;
++	}
++
++	Cvar_SetValue( cl_xhair_circle.name, 0 ); // codes describe line crosshairs
++
++	for( int i = 0; i < ARRAYSIZE( fields ); i++ )
++		Cvar_SetValue( fields[i], bound( -50.0f, value[i], 100.0f ));
++
++	const float *c = value + ARRAYSIZE( fields );
++
++	Q_snprintf( text, sizeof( text ), "%i %i %i %i", (int)bound( 0, c[0], 255 ), (int)bound( 0, c[1], 255 ),
++		(int)bound( 0, c[2], 255 ), (int)bound( 0, c[3], 255 ));
++	Cvar_Set( "xhair_color", text );
++	Cvar_SetValue( "xhair_enable", 1 );
++}
++
++static void CL_XhairPreset_f( void )
++{
++	static const struct
++	{
++		const char *name;
++		float gap, size, thick, pad, dot, t, move;
++	} presets[] =
++	{
++	{ "pro",    -2, 3, 0, 1, 0, 0, 0 },
++	{ "dot",     0, 0, 3, 0, 1, 0, 0 }, // zero length lines are invisible
++	{ "small",  -1, 2, 1, 1, 0, 0, 0 },
++	{ "classic", 0, 5, 0, 0, 0, 0, 1 },
++	{ "big",     2, 9, 2, 1, 0, 0, 0 },
++	{ "tshape",  0, 4, 1, 1, 0, 1, 0 },
++	{ "circle",  0, 0, 0, 0, 0, 0, 0 }, // lines are replaced by a ring
++	};
++	static int next;
++	int i;
++
++	if( !CL_Cross_Available( ))
++		return;
++
++	if( Cmd_Argc() == 2 && !Q_stricmp( Cmd_Argv( 1 ), "next" ))
++	{
++		i = next++ % ARRAYSIZE( presets );
++	}
++	else
++	{
++		for( i = 0; i < ARRAYSIZE( presets ); i++ )
++		{
++			if( Cmd_Argc() == 2 && !Q_stricmp( Cmd_Argv( 1 ), presets[i].name ))
++				break;
++		}
++	}
++
++	if( i == ARRAYSIZE( presets ))
++	{
++		Con_Printf( S_USAGE "xhair_preset <pro|dot|small|classic|big|tshape|circle|next>\n" );
++		return;
++	}
++
++	Cvar_SetValue( "xhair_gap", presets[i].gap );
++	Cvar_SetValue( "xhair_size", presets[i].size );
++	Cvar_SetValue( "xhair_thick", presets[i].thick );
++	Cvar_SetValue( "xhair_pad", presets[i].pad );
++	Cvar_SetValue( "xhair_dot", presets[i].dot );
++	Cvar_SetValue( "xhair_t", presets[i].t );
++	Cvar_SetValue( "xhair_dynamic_move", presets[i].move );
++	Cvar_SetValue( "xhair_dynamic_scale", presets[i].move ); // game ignores movement without it
++	Cvar_SetValue( "xhair_gap_useweaponvalue", 0 );
++	Cvar_SetValue( cl_xhair_circle.name, !Q_strcmp( presets[i].name, "circle" ));
++	Cvar_SetValue( "xhair_enable", 1 );
++	Con_Printf( "crosshair: %s\n", presets[i].name );
++}
++
++static void CL_XhairColor_f( void )
++{
++	static const struct
++	{
++		const char *name, *value;
++	} colors[] =
++	{
++	{ "green",  "0 255 0 255" },
++	{ "yellow", "255 255 0 255" },
++	{ "cyan",   "0 255 255 255" },
++	{ "blue",   "60 120 255 255" },
++	{ "pink",   "255 60 200 255" },
++	{ "red",    "255 40 40 255" },
++	{ "white",  "255 255 255 255" },
++	};
++	int i;
++
++	if( !CL_Cross_Available( ))
++		return;
++
++	if( Cmd_Argc() == 2 )
++	{
++		for( i = 0; i < ARRAYSIZE( colors ); i++ )
++		{
++			if( !Q_stricmp( Cmd_Argv( 1 ), colors[i].name ))
++				break;
++		}
++	}
++	else
++	{
++		// next after the current one
++		for( i = 0; i < ARRAYSIZE( colors ); i++ )
++		{
++			if( !Q_strcmp( Cvar_VariableString( "xhair_color" ), colors[i].value ))
++				break;
++		}
++
++		i = ( i + 1 ) % ARRAYSIZE( colors );
++	}
++
++	if( i == ARRAYSIZE( colors ))
++	{
++		Con_Printf( S_USAGE "xhair_nextcolor [green|yellow|cyan|blue|pink|red|white]\n" );
++		return;
++	}
++
++	Cvar_Set( "xhair_color", colors[i].value );
++	Cvar_SetValue( "xhair_enable", 1 );
++}
++
++// distance to player's box along the ray, negative if it is missed
++static float CL_Cross_RayPlayer( const vec3_t start, const vec3_t dir, const vec3_t origin )
++{
++	static const vec3_t half = { 16.0f, 16.0f, 36.0f };
++	float enter = 0.0f, leave = 8192.0f;
++
++	for( int i = 0; i < 3; i++ )
++	{
++		if( fabs( dir[i] ) < 0.0001f )
++		{
++			if( fabs( start[i] - origin[i] ) > half[i] )
++				return -1.0f;
++			continue;
++		}
++
++		float a = ( origin[i] - half[i] - start[i] ) / dir[i];
++		float b = ( origin[i] + half[i] - start[i] ) / dir[i];
++
++		enter = Q_max( enter, Q_min( a, b ));
++		leave = Q_min( leave, Q_max( a, b ));
++	}
++
++	return enter <= leave ? enter : -1.0f;
++}
++
++void SCR_DrawTeamWarning( void )
++{
++	vec3_t eye, angles, forward, point;
++	float best = 8192.0f;
++	int target = 0;
++
++	if( !cl_teamwarn.value || cls.state != ca_active || cl.background || cl.local.health <= 0 )
++		return;
++
++	const int own = CL_Team_Side( cl.playernum + 1 );
++
++	if( !own )
++		return;
++
++	VectorAdd( cl.simorg, cl.viewheight, eye );
++	// the screen center moves with recoil too
++	VectorAdd( cl.viewangles, cl.punchangle, angles );
++	AngleVectors( angles, forward, NULL, NULL );
++
++	// the nearest player on the line of sight
++	for( int i = 1; i <= cl.maxclients && i <= MAX_CLIENTS; i++ )
++	{
++		const cl_entity_t *ent = CL_GetEntityByIndex( i );
++
++		if( i == cl.playernum + 1 || !ent || !ent->model || ent->curstate.messagenum != cl.parsecount )
++			continue;
++
++		// dead bodies are not solid
++		if( ent->curstate.solid == SOLID_NOT || FBitSet( ent->curstate.effects, EF_NODRAW ))
++			continue;
++
++		const float dist = CL_Cross_RayPlayer( eye, forward, ent->origin );
++
++		if( dist >= 0.0f && dist < best )
++		{
++			best = dist;
++			target = i;
++		}
++	}
++
++	if( !target || CL_Team_Side( target ) != own )
++		return;
++
++	VectorMA( eye, best, forward, point );
++
++	pmtrace_t tr = CL_TraceLine( eye, point, PM_WORLD_ONLY );
++
++	if( tr.fraction < 1.0f )
++		return;
++
++	char text[64];
++	int width, height;
++	rgba_t color;
++
++	Q_snprintf( text, sizeof( text ), "DONG DOI: %s", cl.players[target - 1].name );
++	Con_DrawStringLen( text, &width, &height );
++	MakeRGBA( color, 255, 90, 60, 255 );
++	Con_DrawString(( refState.width - width ) / 2, refState.height / 2 + height * 2, text, color );
++}
++
++// ring made of horizontal pieces, equal rows are joined to save draw calls
++void SCR_DrawCircleCross( void )
++{
++	int r = 0, g = 255, b = 0, a = 255;
++
++	if( !cl_xhair_circle.value || cls.state != ca_active || cls.key_dest != key_game || cl.background )
++		return;
++
++	if( cl.local.health <= 0 || cl.viewentity != cl.playernum + 1 || CL_IsThirdPerson( ))
++		return;
++
++	// no crosshair with scopes, as in the game
++	const char *weapon = clgame.viewent.model ? clgame.viewent.model->name : "";
++
++	if( cl.local.scr_fov <= 40.0f || Q_strstr( weapon, "v_awp" ) || Q_strstr( weapon, "v_scout" )
++		|| Q_strstr( weapon, "v_sg550" ) || Q_strstr( weapon, "v_g3sg1" ))
++		return;
++
++	sscanf( Cvar_VariableString( "xhair_color" ), "%d %d %d %d", &r, &g, &b, &a );
++
++	const int radius = Q_max( 3, (int)( refState.height * 0.012f * bound( 0.3f, cl_xhair_circle.value, 4.0f )));
++	const int thick = Q_max( 1, refState.height / 360 );
++	const int cx = refState.width / 2, cy = refState.height / 2;
++	int start = -radius, last_outer = -1, last_inner = -1;
++
++	for( int y = -radius; y <= radius + 1; y++ )
++	{
++		int outer = -1, inner = 0;
++
++		if( y <= radius )
++		{
++			const int hole = radius - thick;
++
++			outer = sqrt( radius * radius - y * y ) + 0.5f;
++
++			if( abs( y ) < hole )
++				inner = sqrt( hole * hole - y * y ) + 0.5f;
++		}
++
++		if( outer == last_outer && inner == last_inner )
++			continue;
++
++		if( last_outer >= 0 )
++		{
++			const int top = cy + start, height = y - start;
++
++			if( !last_inner )
++			{
++				ref.dllFuncs.FillRGBA( kRenderTransTexture, cx - last_outer, top, last_outer * 2 + 1, height, r, g, b, a );
++			}
++			else
++			{
++				const int width = Q_max( 1, last_outer - last_inner );
++
++				ref.dllFuncs.FillRGBA( kRenderTransTexture, cx - last_outer, top, width, height, r, g, b, a );
++				ref.dllFuncs.FillRGBA( kRenderTransTexture, cx + last_outer - width + 1, top, width, height, r, g, b, a );
++			}
++		}
++
++		start = y;
++		last_outer = outer;
++		last_inner = inner;
++	}
++}
++
++void CL_FXCross_Init( void )
++{
++	Cvar_RegisterVariable( &cl_xhair_circle );
++	Cvar_RegisterVariable( &cl_teamwarn );
++	Cmd_AddRestrictedCommand( "xhair_code", CL_XhairCode_f, "print or apply crosshair share code" );
++	Cmd_AddRestrictedCommand( "xhair_preset", CL_XhairPreset_f, "ready made crosshairs" );
++	Cmd_AddRestrictedCommand( "xhair_nextcolor", CL_XhairColor_f, "change crosshair color" );
++}
+diff --git a/engine/client/cl_fxhud.c b/engine/client/cl_fxhud.c
+new file mode 100644
+index 0000000..21d86af
+--- /dev/null
++++ b/engine/client/cl_fxhud.c
+@@ -0,0 +1,159 @@
++/*
++cl_fxhud.c - color and opacity of the game HUD
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++*/
++
++#include "common.h"
++#include "client.h"
++
++// below 1 makes HUD transparent, above 1 makes it brighter
++static CVAR_DEFINE_AUTO( cl_hud_alpha, "1", FCVAR_ARCHIVE, "HUD opacity, 0.1 - 4" );
++
++// the game reads hud_color every frame, so changing it animates the HUD
++static CVAR_DEFINE_AUTO( cl_hud_rgb, "0", FCVAR_ARCHIVE, "rainbow HUD color, value is the speed, 0 - off" );
++static CVAR_DEFINE_AUTO( cl_hud_rgb_saved, "", FCVAR_ARCHIVE, "HUD color to restore after rainbow" );
++static CVAR_DEFINE_AUTO( cl_hud_bold, "0", FCVAR_ARCHIVE, "thicker HUD icons and digits, 0 - 2" );
++
++int CL_FXHud_Bold( void )
++{
++	return bound( 0, (int)cl_hud_bold.value, 2 );
++}
++
++static void CL_HudRainbow_Stop( void )
++{
++	Cvar_SetValue( cl_hud_rgb.name, 0 );
++
++	if( cl_hud_rgb_saved.string[0] && Cvar_FindVar( "hud_color" ))
++	{
++		Cvar_Set( "hud_color", cl_hud_rgb_saved.string );
++		Cvar_Set( cl_hud_rgb_saved.name, "" );
++	}
++}
++
++void CL_FXHud_Frame( void )
++{
++	static double next;
++	char text[32];
++	int rgb[3];
++
++	if( cl_hud_rgb.value <= 0.0f )
++	{
++		if( cl_hud_rgb_saved.string[0] )
++			CL_HudRainbow_Stop();
++		return;
++	}
++
++	if( host.realtime < next || !Cvar_FindVar( "hud_color" ))
++		return;
++
++	next = host.realtime + 0.05;
++
++	if( !cl_hud_rgb_saved.string[0] )
++		Cvar_Set( cl_hud_rgb_saved.name, Cvar_VariableString( "hud_color" ));
++
++	// full turn of the color wheel takes 8 seconds at speed 1
++	const float hue = fmod( host.realtime * bound( 0.1f, cl_hud_rgb.value, 5.0f ) / 8.0, 1.0 ) * 6.0f;
++
++	for( int i = 0; i < 3; i++ )
++	{
++		const float shifted = fmod( hue + 6.0f - i * 2.0f, 6.0f ); // red, green, blue
++		const float away = shifted > 3.0f ? 6.0f - shifted : shifted;
++
++		rgb[i] = bound( 0.0f, 2.0f - away, 1.0f ) * 255.0f;
++	}
++
++	Q_snprintf( text, sizeof( text ), "%i %i %i", rgb[0], rgb[1], rgb[2] );
++	Cvar_Set( "hud_color", text );
++}
++
++float CL_FXHud_Alpha( void )
++{
++	return bound( 0.1f, cl_hud_alpha.value, 4.0f );
++}
++
++static void CL_HudColor_f( void )
++{
++	static const struct
++	{
++		const char *name, *value;
++	} colors[] =
++	{
++	{ "orange", "255 160 0" }, // game default
++	{ "yellow", "255 230 0" },
++	{ "green",  "0 255 80" },
++	{ "cyan",   "0 220 255" },
++	{ "blue",   "70 130 255" },
++	{ "purple", "170 90 255" },
++	{ "pink",   "255 80 190" },
++	{ "red",    "255 50 50" },
++	{ "white",  "255 255 255" },
++	};
++	int i;
++
++	if( !Cvar_FindVar( "hud_color" ))
++	{
++		Con_Printf( "join a game first, HUD color belongs to the game library\n" );
++		return;
++	}
++
++	// chosen color replaces the rainbow
++	Cvar_SetValue( cl_hud_rgb.name, 0 );
++	Cvar_Set( cl_hud_rgb_saved.name, "" );
++
++	if( Cmd_Argc() == 4 )
++	{
++		char text[32];
++
++		Q_snprintf( text, sizeof( text ), "%i %i %i", bound( 0, Q_atoi( Cmd_Argv( 1 )), 255 ),
++			bound( 0, Q_atoi( Cmd_Argv( 2 )), 255 ), bound( 0, Q_atoi( Cmd_Argv( 3 )), 255 ));
++		Cvar_Set( "hud_color", text );
++		return;
++	}
++
++	if( Cmd_Argc() == 2 )
++	{
++		for( i = 0; i < ARRAYSIZE( colors ); i++ )
++		{
++			if( !Q_stricmp( Cmd_Argv( 1 ), colors[i].name ))
++				break;
++		}
++
++		if( i == ARRAYSIZE( colors ))
++		{
++			Con_Printf( S_USAGE "hud_nextcolor [name | red green blue]\n" );
++			Con_Printf( "names: orange yellow green cyan blue purple pink red white\n" );
++			return;
++		}
++	}
++	else
++	{
++		// next after the current one
++		for( i = 0; i < ARRAYSIZE( colors ); i++ )
++		{
++			if( !Q_strcmp( Cvar_VariableString( "hud_color" ), colors[i].value ))
++				break;
++		}
++
++		i = ( i + 1 ) % ARRAYSIZE( colors );
++	}
++
++	Cvar_Set( "hud_color", colors[i].value );
++}
++
++void CL_FXHud_Init( void )
++{
++	Cvar_RegisterVariable( &cl_hud_alpha );
++	Cvar_RegisterVariable( &cl_hud_rgb );
++	Cvar_RegisterVariable( &cl_hud_rgb_saved );
++	Cvar_RegisterVariable( &cl_hud_bold );
++	Cmd_AddRestrictedCommand( "hud_nextcolor", CL_HudColor_f, "change HUD color" );
++}
+diff --git a/engine/client/cl_fxinspect.c b/engine/client/cl_fxinspect.c
+new file mode 100644
+index 0000000..cf7e5e3
+--- /dev/null
++++ b/engine/client/cl_fxinspect.c
+@@ -0,0 +1,207 @@
++/*
++cl_fxinspect.c - look at the weapon in hands
++Copyright (C) 2026 Xash3D FWGS contributors
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++*/
++
++#include "common.h"
++#include "client.h"
++#include "studio.h"
++#include "mod_local.h"
++
++// The model must have its own animation, it is found by the sequence name.
++// Only the local view model is changed, so it works on any server.
++// Any animation sent by the game (shot, reload, deploy) interrupts it.
++
++static const char *const inspect_names[] = { "inspect", "lookat", "look_at", "look at" };
++
++static struct
++{
++	qboolean active;
++	int      model;    // cl.local.viewmodel which is being inspected
++	int      sequence; // sequence we have started
++	int      idle;     // sequence to return to
++	double   end;
++	int      next;     // models may have several inspect animations
++} inspect;
++
++static studiohdr_t *CL_Inspect_Model( void )
++{
++	model_t *mod = clgame.viewent.model;
++
++	if( cls.state != ca_active || !mod || mod->type != mod_studio || !cl.local.viewmodel )
++		return NULL;
++
++	return Mod_StudioExtradata( mod );
++}
++
++static const mstudioseqdesc_t *CL_Inspect_Sequence( const studiohdr_t *hdr, int i )
++{
++	if( i < 0 || i >= hdr->numseq )
++		return NULL;
++
++	return (const mstudioseqdesc_t *)((const byte *)hdr + hdr->seqindex ) + i;
++}
++
++static qboolean CL_Inspect_Named( const mstudioseqdesc_t *seq )
++{
++	for( int i = 0; i < ARRAYSIZE( inspect_names ); i++ )
++	{
++		if( Q_stristr( seq->label, inspect_names[i] ))
++			return true;
++	}
++
++	return false;
++}
++
++static void CL_Inspect_f( void )
++{
++	const studiohdr_t *hdr = CL_Inspect_Model();
++
++	if( !hdr )
++		return;
++
++	const int current = cl.local.weaponsequence;
++	const mstudioseqdesc_t *cur = CL_Inspect_Sequence( hdr, current );
++	// M4A1 and USP have separate animations without silencer
++	const qboolean unsil = cur && Q_stristr( cur->label, "unsil" ) != NULL;
++	const qboolean again = inspect.active && inspect.model == cl.local.viewmodel && inspect.sequence == current;
++	int chosen = -1;
++
++	if( Cmd_Argc() > 1 )
++	{
++		chosen = Q_atoi( Cmd_Argv( 1 ));
++
++		if( !CL_Inspect_Sequence( hdr, chosen ))
++		{
++			Con_Printf( "no such animation, see inspect_list\n" );
++			return;
++		}
++	}
++	else
++	{
++		int found[16], num = 0, matching[16], nummatching = 0;
++
++		for( int i = 0; i < hdr->numseq; i++ )
++		{
++			const mstudioseqdesc_t *seq = CL_Inspect_Sequence( hdr, i );
++
++			if( !CL_Inspect_Named( seq ))
++				continue;
++
++			if( num < ARRAYSIZE( found ))
++				found[num++] = i;
++
++			if(( Q_stristr( seq->label, "unsil" ) != NULL ) == unsil && nummatching < ARRAYSIZE( matching ))
++				matching[nummatching++] = i;
++		}
++
++		if( nummatching )
++			chosen = matching[inspect.next++ % nummatching];
++		else if( num )
++			chosen = found[inspect.next++ % num];
++
++		if( chosen < 0 )
++		{
++			CL_CenterPrint( "Model nay khong co animation xem", clgame.scrInfo.iHeight * 0.7f );
++			return;
++		}
++	}
++
++	// remember where to return
++	if( !again )
++	{
++		inspect.idle = 0;
++
++		if( cur && Q_stristr( cur->label, "idle" ))
++		{
++			inspect.idle = current;
++		}
++		else
++		{
++			for( int i = 0; i < hdr->numseq; i++ )
++			{
++				const mstudioseqdesc_t *seq = CL_Inspect_Sequence( hdr, i );
++
++				if( Q_stristr( seq->label, "idle" ) && ( Q_stristr( seq->label, "unsil" ) != NULL ) == unsil )
++				{
++					inspect.idle = i;
++					break;
++				}
++			}
++		}
++	}
++
++	const mstudioseqdesc_t *seq = CL_Inspect_Sequence( hdr, chosen );
++
++	inspect.active = true;
++	inspect.model = cl.local.viewmodel;
++	inspect.sequence = chosen;
++	inspect.end = cl.time + ( seq->fps > 0.0f ? Q_max( seq->numframes - 1, 1 ) / seq->fps : 3.0f );
++
++	CL_WeaponAnim( chosen, clgame.viewent.curstate.body );
++}
++
++static void CL_InspectList_f( void )
++{
++	const studiohdr_t *hdr = CL_Inspect_Model();
++
++	if( !hdr )
++	{
++		Con_Printf( "no weapon in hands\n" );
++		return;
++	}
++
++	for( int i = 0; i < hdr->numseq; i++ )
++	{
++		const mstudioseqdesc_t *seq = CL_Inspect_Sequence( hdr, i );
++
++		Con_Printf( "%i. %s%s\n", i, seq->label, CL_Inspect_Named( seq ) ? "  <- inspect" : "" );
++	}
++}
++
++static void CL_InspectButton_f( void )
++{
++	Cbuf_AddText( "touch_removebutton inspect\n" );
++
++	if( Cmd_Argc() > 1 && !Q_stricmp( Cmd_Argv( 1 ), "off" ))
++		return;
++
++	Cbuf_AddText( "touch_addbutton \"inspect\" \"#XEM\" \"inspect\" 0.80 0.28 0.88 0.36 255 255 255 200\n" );
++}
++
++void CL_FXInspect_Frame( void )
++{
++	if( !inspect.active )
++		return;
++
++	// the game has started another animation or changed the weapon
++	if( cls.state != ca_active || cl.local.viewmodel != inspect.model || cl.local.weaponsequence != inspect.sequence )
++	{
++		inspect.active = false;
++		return;
++	}
++
++	// time goes back after map change
++	if( cl.time < inspect.end && inspect.end - cl.time < 60.0 )
++		return;
++
++	inspect.active = false;
++	CL_WeaponAnim( inspect.idle, clgame.viewent.curstate.body );
++}
++
++void CL_FXInspect_Init( void )
++{
++	Cmd_AddCommand( "inspect", CL_Inspect_f, "look at the weapon in hands, optionally animation number" );
++	Cmd_AddRestrictedCommand( "inspect_list", CL_InspectList_f, "list animations of the weapon in hands" );
++	Cmd_AddRestrictedCommand( "inspect_button", CL_InspectButton_f, "add touch button for inspect, \"off\" to remove" );
++}
+diff --git a/engine/client/cl_fxmenu.c b/engine/client/cl_fxmenu.c
+new file mode 100644
+index 0000000..c68d7ad
+--- /dev/null
++++ b/engine/client/cl_fxmenu.c
+@@ -0,0 +1,311 @@
++/*
++cl_fxmenu.c - touch menu for the extra settings of this build
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++*/
++
++#include "common.h"
++#include "client.h"
++#include "mobility_int.h"
++
++#define MENU_ITEMS  12 // two columns, last row is for navigation
++#define MENU_LEFT   0.02f
++#define MENU_TOP    0.12f
++#define MENU_WIDTH  0.28f
++#define MENU_HEIGHT 0.095f
++
++typedef struct
++{
++	const char *label;
++	const char *cvar;    // switched between values
++	const char *values;  // space separated
++	const char *command; // or just run this
++} fxmenu_item_t;
++
++typedef struct
++{
++	const char    *title;
++	fxmenu_item_t items[MENU_ITEMS];
++} fxmenu_page_t;
++
++static const fxmenu_page_t pages[] =
++{
++{ "TAP NEM", {
++	{ "Du luu dan", "sv_practice_nades", "0 1", NULL },
++	{ "Duong du doan", "cl_nadepreview", "0 1", NULL },
++	{ "Duong bom bay", "sv_practice_nade_trail", "0 1", NULL },
++	{ "Camera theo bom", "sv_practice_nade_follow", "0 1", NULL },
++	{ "Noclip bat/tat", NULL, NULL, "practice_noclip" },
++	{ "Round de tap", NULL, NULL, "mp_freezetime 0;mp_roundtime 9;mp_buytime 9;sv_restart 1" },
++} },
++{ "BOT", {
++	{ "Them bot", NULL, NULL, "yb add" },
++	{ "Xoa het bot", NULL, NULL, "yb kickall" },
++	{ "Dat bot dung yen", NULL, NULL, "bot_place" },
++	{ "Tha bot", NULL, NULL, "bot_release" },
++	{ "Kieu di chuyen", "sv_bot_strafe", "0 1 2", NULL },
++	{ "Nhip doi huong", "sv_bot_strafe_time", "0.3 0.7 1.2", NULL },
++	{ "Tieng trung dan", "cl_hitsound", "0 1", NULL },
++	{ "So damage", "cl_hitdamage", "0 1", NULL },
++} },
++{ "HIEU UNG", {
++	{ "Banner", "cl_killbanner", "0 1", NULL },
++	{ "Fade khi kill", "cl_killfade", "0 1 2", NULL },
++	{ "Vet dan", "cl_bullettracers", "0 1 2", NULL },
++	{ "Mau vet dan", "cl_bullettracers_color", "0 1 2 3 5", NULL },
++	{ "Cham bam dan", "cl_recoildot", "0 1", NULL },
++	{ "Nhac thang round", "cl_winmusic", "0 1", NULL },
++	{ "Hien phim bam", "cl_showkeys", "0 1", NULL },
++	{ "Do dam mau", "r_saturation", "1 1.3 1.6 0.6", NULL },
++	{ "Thanh 2 doi", "cl_teambar", "0 1", NULL },
++	{ "Co thanh 2 doi", "cl_teambar_size", "0.8 1 1.3", NULL },
++	{ "Ten HP dong doi", "cl_teamtags", "0 1", NULL },
++	{ "Huong dan ghi tam", "cl_sprayguide", "0 1", NULL },
++} },
++{ "SUNG VA MAY", {
++	{ "Vi tri sung 1", NULL, NULL, "viewmodel_presetpos 1" },
++	{ "Vi tri sung 2", NULL, NULL, "viewmodel_presetpos 2" },
++	{ "Vi tri sung 3", NULL, NULL, "viewmodel_presetpos 3" },
++	{ "Sung mac dinh", NULL, NULL, "viewmodel_presetpos 0" },
++	{ "Do hoa cao", NULL, NULL, "gfx_preset high" },
++	{ "Do hoa thuong", NULL, NULL, "gfx_preset normal" },
++	{ "Do hoa nhanh", NULL, NULL, "gfx_preset fast" },
++	{ "Do hoa potato", NULL, NULL, "gfx_preset potato" },
++	{ "Gioi han FPS", "fps_max", "100 150 200 500 999", NULL },
++	{ "HUD scale", "hud_scale", "0 1.5 2 2.5", NULL },
++	{ "Mo bang mua CS2", NULL, NULL, "fx_menu 0;fx_buymenu" },
++	{ "Nut MUA tren man", "cl_buymenu_button", "0 1", NULL },
++} },
++{ "XEP HANG", {
++	{ "Che do rank", "cl_rank", "0 1", NULL },
++	{ "Bot theo elo", "cl_rank_bots", "0 1", NULL },
++	{ "Bot doi loi danh", "cl_rank_botstyle", "0 1", NULL },
++	{ "Giay tong ket", "cl_rank_summary_time", "4 7 10", NULL },
++	{ "Round de thang", "cl_rank_winrounds", "12 8 5", NULL },
++	{ "Giay vote map", "cl_rank_votetime", "20 30 10", NULL },
++	{ "Xem elo (console)", NULL, NULL, "toggleconsole;rank" },
++} },
++{ "TANG FPS", {
++	{ "Boost FPS bat/tat", NULL, NULL, "fps_boost" },
++	{ "Tu gioi han theo ping", "cl_fpsauto", "0 1", NULL },
++	{ "VSync", "gl_vsync", "0 1", NULL },
++	{ "Vet dan", "cl_bullettracers", "0 1 2", NULL },
++	{ "Gui lenh moi giay", "cl_cmdrate", "30 60 100", NULL },
++	{ "Hien FPS va mang", "net_graph", "0 1", NULL },
++} },
++{ "TAM NGAM", {
++	{ "Mau tam co san", NULL, NULL, "xhair_preset next;fx_menu 7" },
++	{ "Doi mau", NULL, NULL, "xhair_nextcolor;fx_menu 7" },
++	{ "Do dai", "xhair_size", "1 2 3 5 8", NULL },
++	{ "Khoang ho", "xhair_gap", "-3 -1 0 2 4", NULL },
++	{ "Do day", "xhair_thick", "0 1 2 3", NULL },
++	{ "Vien den", "xhair_pad", "0 1 2", NULL },
++	{ "Cham giua", "xhair_dot", "0 1", NULL },
++	{ "Chu T", "xhair_t", "0 1", NULL },
++	{ "Tam dong (gian ra)", "xhair_dynamic_scale", "0 1", NULL },
++	{ "Canh bao dong doi", "cl_teamwarn", "0 1", NULL },
++	{ "Cham giat theo dan", "cl_recoildot", "0 1", NULL },
++	{ "Xem ma tam", NULL, NULL, "toggleconsole;xhair_code" },
++} },
++{ "MAU HUD", {
++	{ "Do dam", "cl_hud_alpha", "0.5 0.7 1 1.5 2 3 4", NULL },
++	{ "Net day", "cl_hud_bold", "0 1 2", NULL },
++	{ "RGB cau vong", "cl_hud_rgb", "0 1 2 4", NULL },
++	{ "Cam (goc)", NULL, NULL, "hud_nextcolor orange" },
++	{ "Trang", NULL, NULL, "hud_nextcolor white" },
++	{ "Xanh la", NULL, NULL, "hud_nextcolor green" },
++	{ "Xanh ngoc", NULL, NULL, "hud_nextcolor cyan" },
++	{ "Xanh duong", NULL, NULL, "hud_nextcolor blue" },
++	{ "Tim", NULL, NULL, "hud_nextcolor purple" },
++	{ "Hong", NULL, NULL, "hud_nextcolor pink" },
++	{ "Do", NULL, NULL, "hud_nextcolor red" },
++	{ "Vang", NULL, NULL, "hud_nextcolor yellow" },
++} },
++{ "TIEN ICH", {
++	{ "Vao nhanh server", NULL, NULL, "fx_menu 0;quickjoin" },
++	{ "Goc nhin FOV", "cl_viewfov", "90 95 100 80", NULL },
++	{ "Tam tron", "cl_xhair_circle", "0 1 1.5 2", NULL },
++	{ "Xem sung / dao", NULL, NULL, "fx_menu 0;inspect" },
++	{ "Them nut XEM", NULL, NULL, "inspect_button" },
++	{ "Xoa nut XEM", NULL, NULL, "inspect_button off" },
++	{ "Tap phan xa (10 lan)", NULL, NULL, "fx_menu 0;reflex_start" },
++	{ "Dung tap phan xa", NULL, NULL, "reflex_stop" },
++} },
++};
++
++static int menu_page = -1; // closed
++
++static void CL_FXMenu_Button( int id, const char *label, const char *command, float x, float y, float width )
++{
++	// temporary buttons (flag CLIENT) are never saved to touch config
++	Cbuf_AddTextf( "touch_addbutton \"fxm_%i\" \"#%s\" \"%s\" %f %f %f %f 255 180 0 255 %i\n",
++		id, label, command, x, y, x + width, y + MENU_HEIGHT, TOUCH_FL_CLIENT | TOUCH_FL_NOEDIT );
++}
++
++static void CL_FXMenu_Open( int page )
++{
++	Cbuf_AddText( "touch_removebutton \"fxm_*\"\n" );
++	menu_page = page;
++
++	if( page < 0 )
++		return;
++
++	for( int i = 0; i < MENU_ITEMS; i++ )
++	{
++		const fxmenu_item_t *item = &pages[page].items[i];
++		char label[64], command[64];
++
++		if( !item->label )
++			continue;
++
++		if( item->cvar )
++		{
++			// show current value, rounded values look nicer than strings like "0.300"
++			Q_snprintf( label, sizeof( label ), "%s: %s", item->label, Cvar_VariableString( item->cvar ));
++			Q_snprintf( command, sizeof( command ), "fx_next %i %i", page, i );
++		}
++		else
++		{
++			Q_strncpy( label, item->label, sizeof( label ));
++			Q_snprintf( command, sizeof( command ), "fx_item %i %i", page, i );
++		}
++
++		CL_FXMenu_Button( i, label, command, MENU_LEFT + ( i % 2 ) * MENU_WIDTH, MENU_TOP + ( i / 2 ) * MENU_HEIGHT, MENU_WIDTH );
++	}
++
++	// navigation
++	const float y = MENU_TOP + ( MENU_ITEMS / 2 ) * MENU_HEIGHT;
++	char label[64], command[64];
++
++	Q_snprintf( label, sizeof( label ), "> %s", pages[( page + 1 ) % ARRAYSIZE( pages )].title );
++	Q_snprintf( command, sizeof( command ), "fx_menu %i", (int)(( page + 1 ) % ARRAYSIZE( pages )) + 1 );
++	CL_FXMenu_Button( MENU_ITEMS, label, command, MENU_LEFT, y, MENU_WIDTH );
++	CL_FXMenu_Button( MENU_ITEMS + 1, "DONG", "fx_menu 0", MENU_LEFT + MENU_WIDTH, y, MENU_WIDTH );
++}
++
++static void CL_FXMenu_f( void )
++{
++	if( !Cvar_VariableInteger( "touch_enable" ))
++	{
++		Con_Printf( "fx_menu uses touch buttons, set touch_enable 1\n" );
++		return;
++	}
++
++	if( Cmd_Argc() < 2 )
++	{
++		// without argument just toggle
++		CL_FXMenu_Open( menu_page < 0 ? 0 : -1 );
++		return;
++	}
++
++	const int page = Q_atoi( Cmd_Argv( 1 )) - 1;
++
++	CL_FXMenu_Open( page < (int)ARRAYSIZE( pages ) ? page : -1 );
++}
++
++static const fxmenu_item_t *CL_FXMenu_ArgItem( int *page )
++{
++	if( Cmd_Argc() != 3 )
++		return NULL;
++
++	*page = Q_atoi( Cmd_Argv( 1 ));
++	const int item = Q_atoi( Cmd_Argv( 2 ));
++
++	if( *page < 0 || *page >= (int)ARRAYSIZE( pages ) || item < 0 || item >= MENU_ITEMS || !pages[*page].items[item].label )
++		return NULL;
++
++	return &pages[*page].items[item];
++}
++
++static void CL_FXMenu_Next_f( void )
++{
++	int page;
++	const fxmenu_item_t *item = CL_FXMenu_ArgItem( &page );
++	char values[64], *list[8], *p;
++	int count = 0, next = 0;
++
++	if( !item || !item->cvar )
++		return;
++
++	Q_strncpy( values, item->values, sizeof( values ));
++
++	for( p = values; *p && count < 8; )
++	{
++		list[count++] = p;
++
++		while( *p && *p != ' ' )
++			p++;
++
++		if( *p )
++			*p++ = 0;
++	}
++
++	for( int i = 0; i < count; i++ )
++	{
++		if( Q_atof( list[i] ) == Cvar_VariableValue( item->cvar ))
++		{
++			next = ( i + 1 ) % count;
++			break;
++		}
++	}
++
++	Cvar_Set( item->cvar, list[next] );
++	CL_FXMenu_Open( page ); // update labels
++}
++
++static void CL_FXMenu_Item_f( void )
++{
++	int page;
++	const fxmenu_item_t *item = CL_FXMenu_ArgItem( &page );
++
++	if( !item || !item->command )
++		return;
++
++	Cbuf_AddText( item->command );
++	Cbuf_AddText( "\n" );
++}
++
++void SCR_DrawFXMenu( void )
++{
++	if( menu_page < 0 )
++		return;
++
++	if( cls.state != ca_active )
++	{
++		CL_FXMenu_Open( -1 ); // disconnected or changing level
++		return;
++	}
++
++	if( cls.key_dest != key_game )
++		return;
++
++	const float w = refState.width, h = refState.height;
++	rgba_t color;
++
++	// dark cells with borders behind the button texts
++	for( int i = 0; i < MENU_ITEMS + 2; i++ )
++	{
++		const float x = ( MENU_LEFT + ( i % 2 ) * MENU_WIDTH ) * w;
++		const float y = ( MENU_TOP + ( i / 2 ) * MENU_HEIGHT ) * h;
++
++		ref.dllFuncs.FillRGBA( kRenderTransTexture, x + 1, y + 1, MENU_WIDTH * w - 2, MENU_HEIGHT * h - 2, 0, 0, 0, 190 );
++	}
++
++	MakeRGBA( color, 255, 180, 0, 255 );
++	Con_DrawString( MENU_LEFT * w, ( MENU_TOP - 0.04f ) * h, pages[menu_page].title, color );
++}
++
++void CL_FXMenu_Init( void )
++{
++	Cmd_AddRestrictedCommand( "fx_menu", CL_FXMenu_f, "open or close the settings menu" );
++	Cmd_AddRestrictedCommand( "fx_next", CL_FXMenu_Next_f, "used by fx_menu" );
++	Cmd_AddRestrictedCommand( "fx_item", CL_FXMenu_Item_f, "used by fx_menu" );
++}
+diff --git a/engine/client/cl_fxperf.c b/engine/client/cl_fxperf.c
+new file mode 100644
+index 0000000..836fba1
+--- /dev/null
++++ b/engine/client/cl_fxperf.c
+@@ -0,0 +1,125 @@
++/*
++cl_fxperf.c - FPS boost switch and automatic FPS limit for high ping
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++*/
++
++#include "common.h"
++#include "client.h"
++
++static CVAR_DEFINE_AUTO( cl_fpsauto, "0", FCVAR_ARCHIVE, "online: lower FPS limit when ping is high, so no frames are lost" );
++static CVAR_DEFINE_AUTO( fps_boost_saved, "", FCVAR_ARCHIVE, "settings to restore when fps_boost is turned off" );
++
++// all of them are applied without restart, only visual details
++static const struct
++{
++	const char *name;
++	const char *value;
++} boost[] =
++{
++	{ "r_detailtextures", "0" },
++	{ "gl_anisotropy", "0" },
++	{ "mp_decals", "20" },
++	{ "cl_corpsestay", "0" },
++	{ "cl_shadows", "0" },
++	{ "cl_weather", "0" },
++	{ "r_ripple", "0" },
++	{ "cl_lightstyle_lerping", "0" },
++	{ "cl_himodels", "0" },
++};
++
++// called every frame, returns 0 if there is no limit
++double CL_FPSAutoLimit( void )
++{
++	static double limit, next_update;
++
++	if( !cl_fpsauto.value || cls.state != ca_active || cls.demoplayback || cl.maxclients < 2 )
++		return 0.0;
++
++	if( host.realtime >= next_update || host.realtime + 2.0 < next_update )
++	{
++		// every frame takes one of CL_UPDATE_BACKUP slots until server answers
++		const double wanted = bound( 60.0, 50.0 / ( bound( 0.0f, cls.latency, 1.0f ) + 0.05f ), 999.0 );
++
++		// don't jump around with small changes of ping
++		if( !limit || fabs( wanted - limit ) > limit * 0.1 )
++			limit = wanted;
++
++		next_update = host.realtime + 1.0;
++	}
++
++	return limit;
++}
++
++static void CL_FPSBoost_f( void )
++{
++	const qboolean saved = fps_boost_saved.string[0] != 0;
++	const qboolean enable = Cmd_Argc() > 1 ? Q_atoi( Cmd_Argv( 1 )) != 0 : !saved;
++	char list[256] = "";
++
++	if( enable == saved )
++	{
++		Con_Printf( "fps boost is already %s\n", enable ? "on" : "off" );
++		return;
++	}
++
++	if( enable )
++	{
++		int len = 0;
++
++		for( int i = 0; i < ARRAYSIZE( boost ); i++ )
++		{
++			// "-" for cvars which don't exist
++			const char *old = Cvar_FindVar( boost[i].name ) ? Cvar_VariableString( boost[i].name ) : "-";
++
++			len += Q_snprintf( list + len, sizeof( list ) - len, "%s%s", i ? " " : "", old[0] ? old : "-" );
++		}
++
++		Cvar_DirectSet( &fps_boost_saved, list );
++
++		for( int i = 0; i < ARRAYSIZE( boost ); i++ )
++		{
++			if( Cvar_FindVar( boost[i].name ))
++				Cvar_Set( boost[i].name, boost[i].value );
++		}
++	}
++	else
++	{
++		char *p = list;
++
++		Q_strncpy( list, fps_boost_saved.string, sizeof( list ));
++
++		for( int i = 0; i < ARRAYSIZE( boost ) && *p; i++ )
++		{
++			char *value = p;
++
++			while( *p && *p != ' ' )
++				p++;
++
++			if( *p )
++				*p++ = 0;
++
++			if( Q_strcmp( value, "-" ) && Cvar_FindVar( boost[i].name ))
++				Cvar_Set( boost[i].name, value );
++		}
++
++		Cvar_DirectSet( &fps_boost_saved, "" );
++	}
++
++	Con_Printf( "fps boost %s\n", enable ? "on" : "off" );
++}
++
++void CL_FXPerf_Init( void )
++{
++	Cvar_RegisterVariable( &cl_fpsauto );
++	Cvar_RegisterVariable( &fps_boost_saved );
++	Cmd_AddRestrictedCommand( "fps_boost", CL_FPSBoost_f, "turn FPS boost on or off, old settings are restored" );
++}
+diff --git a/engine/client/cl_fxpractice.c b/engine/client/cl_fxpractice.c
+new file mode 100644
+index 0000000..f187e87
+--- /dev/null
++++ b/engine/client/cl_fxpractice.c
+@@ -0,0 +1,238 @@
++/*
++cl_fxpractice.c - drawing for practice tools: grenade path, hit sound and damage
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++*/
++
++#include "common.h"
++#include "client.h"
++#include "pm_defs.h"
++
++#define PREVIEW_POINTS 256
++#define DAMAGE_NUMBERS 8
++#define DAMAGE_TIME    1.0f
++
++static CVAR_DEFINE_AUTO( cl_nadepreview, "0", FCVAR_ARCHIVE, "show where your grenade will fly (only on your own server)" );
++static CVAR_DEFINE_AUTO( cl_hitsound, "0", FCVAR_ARCHIVE, "tick sound on hit (only on your own server)" );
++static CVAR_DEFINE_AUTO( cl_hitdamage, "0", FCVAR_ARCHIVE, "show damage numbers (only on your own server)" );
++
++static struct
++{
++	double time;
++	int    count;
++	vec3_t points[PREVIEW_POINTS];
++} preview;
++
++static struct
++{
++	double   time;
++	int      damage;
++	qboolean killed;
++} damages[DAMAGE_NUMBERS];
++static int next_damage;
++
++void CL_FX_Damage( int damage, qboolean killed )
++{
++	if( cl_hitsound.value )
++	{
++		// players can replace the sound, looking for the file on every hit would stutter
++		static int servercount = -1;
++		static qboolean custom;
++
++		if( servercount != cl.servercount )
++		{
++			servercount = cl.servercount;
++			custom = FS_FileExists( "sound/hit/hit.wav", false );
++		}
++
++		const char *name = custom ? "hit/hit.wav" : "buttons/blip1.wav";
++
++		S_StartLocalSound( name, 1.0f, false );
++	}
++
++	damages[next_damage].time = host.realtime;
++	damages[next_damage].damage = damage;
++	damages[next_damage].killed = killed;
++	next_damage = ( next_damage + 1 ) % DAMAGE_NUMBERS;
++}
++
++static void SCR_PracticeDot( const vec3_t point, int radius, int r, int g, int b )
++{
++	vec3_t screen;
++
++	if( ref.dllFuncs.WorldToScreen( point, screen ))
++		return; // behind the camera
++
++	const float x = clgame.viewport[0] + clgame.viewport[2] * 0.5f * ( 1.0f + screen[0] );
++	const float y = clgame.viewport[1] + clgame.viewport[3] * 0.5f * ( 1.0f - screen[1] );
++
++	if( x < 0 || y < 0 || x > refState.width || y > refState.height )
++		return;
++
++	ref.dllFuncs.FillRGBA( kRenderTransTexture, x - radius, y - radius, radius * 2, radius * 2, r, g, b, 230 );
++}
++
++// same math as the game uses to throw and bounce grenades
++static void CL_PredictGrenade( qboolean smoke )
++{
++	vec3_t angles, forward, pos, vel, end;
++	const float dt = 0.02f;
++	const float gravity = clgame.movevars.gravity * 0.55f;
++
++	VectorAdd( cl.viewangles, cl.punchangle, angles );
++
++	if( angles[PITCH] < 0.0f )
++		angles[PITCH] = -10.0f + angles[PITCH] * ( 80.0f / 90.0f );
++	else angles[PITCH] = -10.0f + angles[PITCH] * ( 100.0f / 90.0f );
++
++	const float speed = Q_min( 750.0f, ( 90.0f - angles[PITCH] ) * 6.0f );
++
++	AngleVectors( angles, forward, NULL, NULL );
++	VectorAdd( cl.simorg, cl.viewheight, pos );
++	VectorMA( pos, 16.0f, forward, pos );
++	VectorScale( forward, speed, vel );
++	VectorAdd( vel, cl.simvel, vel );
++
++	preview.count = 0;
++
++	for( float t = 0.0f; preview.count < PREVIEW_POINTS; t += dt )
++	{
++		vel[2] -= gravity * dt;
++		VectorMA( pos, dt, vel, end );
++
++		pmtrace_t tr = CL_TraceLine( pos, end, PM_WORLD_ONLY );
++
++		VectorCopy( tr.endpos, pos );
++		VectorCopy( pos, preview.points[preview.count] );
++		preview.count++;
++
++		if( tr.fraction < 1.0f )
++		{
++			const float backoff = DotProduct( vel, tr.plane.normal ) * 1.3f;
++
++			VectorMA( vel, -backoff, tr.plane.normal, vel );
++
++			if( tr.plane.normal[2] > 0.7f )
++			{
++				VectorScale( vel, 0.8f, vel );
++
++				if( DotProduct( vel, vel ) < 900.0f )
++					break;
++			}
++		}
++
++		// smoke waits until it stops, others explode in the air
++		if( t >= ( smoke ? 5.0f : 1.5f ))
++			break;
++	}
++}
++
++static void SCR_DrawGrenadePreview( void )
++{
++	const model_t *view = clgame.viewent.model;
++
++	if( !cl_nadepreview.value || !view || cl.local.health <= 0 || cl.viewentity != cl.playernum + 1 )
++		return;
++
++	if( !Q_strstr( view->name, "grenade" ) && !Q_strstr( view->name, "flashbang" ))
++		return;
++
++	if( host.realtime >= preview.time || preview.time - host.realtime > 1.0 )
++	{
++		preview.time = host.realtime + 0.03;
++		CL_PredictGrenade( Q_strstr( view->name, "smoke" ) != NULL );
++	}
++
++	const int size = Q_max( 1, refState.height / 360 );
++
++	// first points are too close to the camera
++	for( int i = 4; i < preview.count; i += 3 )
++		SCR_PracticeDot( preview.points[i], size, 0, 255, 120 );
++
++	if( preview.count )
++		SCR_PracticeDot( preview.points[preview.count - 1], size * 3, 255, 220, 0 );
++}
++
++static void SCR_DrawDamageNumbers( void )
++{
++	if( !cl_hitdamage.value )
++		return;
++
++	for( int i = 0; i < DAMAGE_NUMBERS; i++ )
++	{
++		const float age = host.realtime - damages[i].time;
++		char text[16];
++		rgba_t color;
++
++		if( !damages[i].time || age < 0.0f || age > DAMAGE_TIME )
++			continue;
++
++		const int alpha = 255 * bound( 0.0f, ( DAMAGE_TIME - age ) * 2.0f, 1.0f );
++		const int x = refState.width / 2 + refState.height * 0.05f + ( i % 3 ) * refState.height * 0.03f;
++		const int y = refState.height / 2 - refState.height * ( 0.03f + age * 0.08f );
++
++		Q_snprintf( text, sizeof( text ), "-%i", damages[i].damage );
++		MakeRGBA( color, 255, damages[i].killed ? 60 : 220, 60, alpha );
++		Con_DrawString( x, y, text, color );
++	}
++}
++
++void SCR_DrawPractice( void )
++{
++	if( cls.state != ca_active || cl.background )
++		return;
++
++	SCR_DrawDamageNumbers();
++
++	// helpers which would be unfair on other people servers
++	if( !SV_Active( ))
++		return;
++
++	SCR_DrawGrenadePreview();
++
++	if( host.realtime < g_practice_trail.trail_until )
++	{
++		const int size = Q_max( 1, refState.height / 360 );
++
++		// every third point is enough and much cheaper
++		for( int i = 0; i < g_practice_trail.num_points; i += 3 )
++			SCR_PracticeDot( g_practice_trail.points[i], size, 255, 90, 0 );
++	}
++}
++
++// returns true if the view was moved to follow a grenade
++qboolean CL_FX_PracticeCamera( ref_viewpass_t *rvp )
++{
++	vec3_t forward, wanted;
++
++	if( !SV_Active() || !g_practice_trail.following || cls.state != ca_active )
++		return false;
++
++	AngleVectors( rvp->viewangles, forward, NULL, NULL );
++	VectorMA( g_practice_trail.follow_pos, -100.0f, forward, wanted );
++	wanted[2] += 16.0f;
++
++	pmtrace_t tr = CL_TraceLine( g_practice_trail.follow_pos, wanted, PM_WORLD_ONLY );
++
++	VectorCopy( tr.endpos, rvp->vieworigin );
++
++	if( tr.fraction < 1.0f )
++		VectorMA( rvp->vieworigin, 4.0f, tr.plane.normal, rvp->vieworigin );
++
++	return true;
++}
++
++void CL_FXPractice_Init( void )
++{
++	Cvar_RegisterVariable( &cl_nadepreview );
++	Cvar_RegisterVariable( &cl_hitsound );
++	Cvar_RegisterVariable( &cl_hitdamage );
++}
+diff --git a/engine/client/cl_fxrank.c b/engine/client/cl_fxrank.c
+new file mode 100644
+index 0000000..9186985
+--- /dev/null
++++ b/engine/client/cl_fxrank.c
+@@ -0,0 +1,820 @@
++/*
++cl_fxrank.c - ranked games against bots and friends on own server
++
++A match is played on defusal maps until one side wins enough rounds,
++then rating changes and the next map is voted for. Rating is Elo-like,
++kept per player name by the host. Bots of YaPB get harder when the
++average rating of human players grows.
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++*/
++
++#include "common.h"
++#include "client.h"
++#include "mobility_int.h"
++
++#define RANK_FILE   "fxrank.txt"
++#define RANK_SAVED  128
++#define RANK_START  1000
++#define RANK_MIN    100
++#define RANK_K      50.0f
++#define VOTE_MAPS   3
++#define VOTE_POOL   128
++
++enum
++{
++	SIDE_NONE = 0,
++	SIDE_CT,
++	SIDE_T,
++};
++
++static CVAR_DEFINE_AUTO( cl_rank, "0", FCVAR_ARCHIVE, "ranked mode on own server: rating and round summary" );
++static CVAR_DEFINE_AUTO( cl_rank_bots, "1", FCVAR_ARCHIVE, "ranked mode: bot difficulty follows rating" );
++static CVAR_DEFINE_AUTO( cl_rank_botstyle, "1", FCVAR_ARCHIVE, "ranked mode: bots change play style every round" );
++static CVAR_DEFINE_AUTO( cl_rank_summary_time, "7", FCVAR_ARCHIVE, "how long the round summary is shown" );
++static CVAR_DEFINE_AUTO( cl_rank_winrounds, "12", FCVAR_ARCHIVE, "ranked mode: rounds needed to win a match" );
++static CVAR_DEFINE_AUTO( cl_rank_votetime, "20", FCVAR_ARCHIVE, "ranked mode: seconds to vote for the next map" );
++
++typedef struct
++{
++	char name[MAX_SCOREBOARDNAME];
++	int  rating, rounds, wins, kills, deaths;
++} rank_record_t;
++
++typedef struct
++{
++	char     name[MAX_SCOREBOARDNAME];
++	int      side;
++	qboolean bot;
++	int      kills, deaths, headshots, damage;
++	int      rating, delta;
++} rank_row_t;
++
++static struct
++{
++	int      servercount;
++	qboolean loaded;
++	qboolean round_open;
++
++	rank_record_t records[RANK_SAVED];
++	int           num_records;
++
++	struct
++	{
++		int kills, deaths, headshots;
++	} stats[MAX_CLIENTS + 1];
++
++	// totals of the whole match
++	struct
++	{
++		char name[MAX_SCOREBOARDNAME];
++		int  kills, deaths, headshots, damage;
++	} match[MAX_CLIENTS + 1];
++
++	int      wins[3];
++	qboolean started;  // server limits are set
++	qboolean over;     // match is finished
++	qboolean final;    // summary of the whole match is shown
++
++	qboolean voting;
++	double   vote_end, vote_tell;
++	char     maps[VOTE_MAPS][64];
++	int      num_maps;
++
++	int level;         // difficulty given to bots, -1 - not yet
++	qboolean styled;   // bot cvars were changed
++
++	rank_row_t rows[MAX_CLIENTS];
++	int        num_rows;
++	int        winner;
++	double     show_until;
++} rank;
++
++static const char *CL_Rank_Title( int rating )
++{
++	if( rating < 900 ) return "Dong";
++	if( rating < 1100 ) return "Bac";
++	if( rating < 1300 ) return "Vang";
++	if( rating < 1500 ) return "Bach Kim";
++	if( rating < 1700 ) return "Kim Cuong";
++	return "Cao Thu";
++}
++
++// YaPB difficulty is 0..4
++static int CL_Rank_BotLevel( int rating )
++{
++	return bound( 0, ( rating - 700 ) / 200, 4 );
++}
++
++static int CL_Rank_BotRating( int level )
++{
++	return 800 + level * 200;
++}
++
++static void CL_Rank_Load( void )
++{
++	fs_offset_t size;
++
++	if( rank.loaded )
++		return;
++
++	rank.loaded = true;
++
++	char *file = (char *)FS_LoadFile( RANK_FILE, &size, true );
++
++	if( !file )
++		return;
++
++	// every line: rating rounds wins kills deaths name
++	for( char *line = file; line && *line && rank.num_records < RANK_SAVED; )
++	{
++		char *next = strchr( line, '\n' );
++		rank_record_t r = { 0 };
++		int offset = 0;
++
++		if( next )
++			*next++ = 0;
++
++		if( sscanf( line, "%d %d %d %d %d %n", &r.rating, &r.rounds, &r.wins, &r.kills, &r.deaths, &offset ) == 5 && offset && line[offset] )
++		{
++			Q_strncpy( r.name, line + offset, sizeof( r.name ));
++			rank.records[rank.num_records++] = r;
++		}
++
++		line = next;
++	}
++
++	Mem_Free( file );
++}
++
++static void CL_Rank_Save( void )
++{
++	file_t *f = FS_Open( RANK_FILE, "w", true );
++
++	if( !f )
++		return;
++
++	for( int i = 0; i < rank.num_records; i++ )
++	{
++		const rank_record_t *r = &rank.records[i];
++
++		FS_Printf( f, "%i %i %i %i %i %s\n", r->rating, r->rounds, r->wins, r->kills, r->deaths, r->name );
++	}
++
++	FS_Close( f );
++}
++
++static rank_record_t *CL_Rank_Record( const char *name )
++{
++	rank_record_t *r;
++
++	CL_Rank_Load();
++
++	for( int i = 0; i < rank.num_records; i++ )
++	{
++		if( !Q_strcmp( rank.records[i].name, name ))
++			return &rank.records[i];
++	}
++
++	if( rank.num_records < RANK_SAVED )
++	{
++		r = &rank.records[rank.num_records++];
++	}
++	else
++	{
++		// forget the one who played less than others
++		r = &rank.records[0];
++
++		for( int i = 1; i < RANK_SAVED; i++ )
++		{
++			if( rank.records[i].rounds < r->rounds )
++				r = &rank.records[i];
++		}
++	}
++
++	memset( r, 0, sizeof( *r ));
++	Q_strncpy( r->name, name, sizeof( r->name ));
++	r->rating = RANK_START;
++
++	return r;
++}
++
++static qboolean CL_Rank_Active( void )
++{
++#if !XASH_DEDICATED
++	// defusal maps only
++	return cl_rank.value && SV_Active() && cl.maxclients > 1 && !Q_strnicmp( clgame.mapname, "de_", 3 );
++#else
++	return false;
++#endif
++}
++
++static int CL_Rank_WinRounds( void )
++{
++	return Q_max( 1, (int)cl_rank_winrounds.value );
++}
++
++static void CL_Rank_CloseVote( void )
++{
++	if( !rank.voting )
++		return;
++
++	rank.voting = false;
++	SV_Practice_OpenVote( false );
++	Cbuf_AddText( "touch_removebutton \"fxv_*\"\n" );
++}
++
++static void CL_Rank_ResetMatch( void )
++{
++	CL_Rank_CloseVote();
++
++	rank.round_open = false;
++	rank.started = false;
++	rank.over = false;
++	rank.show_until = 0;
++	memset( rank.stats, 0, sizeof( rank.stats ));
++	memset( rank.match, 0, sizeof( rank.match ));
++	memset( rank.wins, 0, sizeof( rank.wins ));
++}
++
++static void CL_Rank_CheckServer( void )
++{
++	if( rank.servercount == cl.servercount )
++		return;
++
++	rank.servercount = cl.servercount;
++	rank.level = -1;
++	CL_Rank_ResetMatch();
++}
++
++static int CL_Rank_HumanAverage( void )
++{
++	int sum = 0, count = 0;
++
++	for( int i = 1; i <= cl.maxclients && i <= MAX_CLIENTS; i++ )
++	{
++		if( !cl.players[i - 1].name[0] || SV_Practice_IsBot( i ))
++			continue;
++
++		sum += CL_Rank_Record( cl.players[i - 1].name )->rating;
++		count++;
++	}
++
++	return count ? sum / count : RANK_START;
++}
++
++static void CL_Rank_SetupBots( void )
++{
++	if( cl_rank_bots.value )
++	{
++		const int level = CL_Rank_BotLevel( CL_Rank_HumanAverage( ));
++
++		if( level != rank.level )
++		{
++			rank.level = level;
++			Cbuf_AddTextf( "yb_difficulty_min -1\nyb_difficulty_max -1\nyb_difficulty_auto 0\nyb_difficulty %i\n", level );
++		}
++	}
++
++	if( cl_rank_botstyle.value )
++	{
++		// rush, sneak or hold positions
++		const int style = COM_RandomLong( 0, 2 );
++
++		rank.styled = true;
++		Cbuf_AddTextf( "yb_camping_allowed %i\nyb_walking_allowed %i\n", style == 2, style != 0 );
++	}
++}
++
++static void CL_Rank_ClearRound( void )
++{
++	memset( rank.stats, 0, sizeof( rank.stats ));
++
++	// forget damage done before the round
++	for( int i = 1; i <= cl.maxclients && i <= MAX_CLIENTS; i++ )
++		SV_Practice_TakeDamage( i );
++}
++
++static void CL_Rank_AddRow( int i, int side, const char *name, int kills, int deaths, int headshots, int damage )
++{
++	rank_row_t *row = &rank.rows[rank.num_rows++];
++
++	memset( row, 0, sizeof( *row ));
++	Q_strncpy( row->name, name, sizeof( row->name ));
++	row->side = side;
++	row->bot = SV_Practice_IsBot( i );
++	row->kills = kills;
++	row->deaths = deaths;
++	row->headshots = headshots;
++	row->damage = damage;
++	row->rating = row->bot ? CL_Rank_BotRating( rank.level >= 0 ? rank.level : CL_Rank_BotLevel( CL_Rank_HumanAverage( )))
++		: CL_Rank_Record( name )->rating;
++}
++
++// changes rating of humans, rows must hold totals of the match
++static void CL_Rank_Rate( int winner )
++{
++	int sum[3] = { 0 }, count[3] = { 0 };
++
++	for( int i = 0; i < rank.num_rows; i++ )
++	{
++		sum[rank.rows[i].side] += rank.rows[i].rating;
++		count[rank.rows[i].side]++;
++	}
++
++	if( !count[SIDE_CT] || !count[SIDE_T] )
++		return;
++
++	for( int i = 0; i < rank.num_rows; i++ )
++	{
++		rank_row_t *row = &rank.rows[i];
++		const int other = row->side == SIDE_CT ? SIDE_T : SIDE_CT;
++
++		if( row->bot )
++			continue;
++
++		rank_record_t *r = CL_Rank_Record( row->name );
++		const float enemy = (float)sum[other] / count[other];
++		const float expected = 1.0f / ( 1.0f + powf( 10.0f, ( enemy - r->rating ) / 400.0f ));
++		const float result = winner == row->side ? 1.0f : 0.0f;
++
++		// small bonus for own play on top of the team result
++		const int own = bound( -5, ( row->kills - row->deaths ) / 3, 10 );
++		const int delta = Q_rint( RANK_K * ( result - expected )) + own;
++		const int rating = Q_max( RANK_MIN, r->rating + delta );
++
++		row->delta = rating - r->rating;
++		row->rating = r->rating = rating;
++		r->rounds++; // finished matches
++		r->wins += result == 1.0f;
++		r->kills += row->kills;
++		r->deaths += row->deaths;
++	}
++
++	CL_Rank_Save();
++
++	// friends see their own change even without this build
++	for( int i = 1; i <= cl.maxclients && i <= MAX_CLIENTS; i++ )
++	{
++		if( i == cl.playernum + 1 || SV_Practice_IsBot( i ))
++			continue;
++
++		for( int j = 0; j < rank.num_rows; j++ )
++		{
++			const rank_row_t *row = &rank.rows[j];
++
++			if( !row->bot && !Q_strcmp( row->name, cl.players[i - 1].name ))
++			{
++				char text[128];
++
++				Q_snprintf( text, sizeof( text ), "ELO %+i -> %i (%s)", row->delta, row->rating, CL_Rank_Title( row->rating ));
++				SV_Practice_Tell( i, text );
++				break;
++			}
++		}
++	}
++}
++
++// map names are put into console commands, don't trust file names
++static qboolean CL_Rank_SafeMapName( const char *name )
++{
++	for( const char *c = name; *c; c++ )
++	{
++		if( !isalnum( (byte)*c ) && *c != '_' && *c != '-' )
++			return false;
++	}
++
++	return name[0] != 0;
++}
++
++static void CL_Rank_StartVote( void )
++{
++	char pool[VOTE_POOL][64];
++	int count = 0;
++
++	search_t *search = FS_Search( "maps/de_*.bsp", true, 0 );
++
++	if( search )
++	{
++		for( int i = 0; i < search->numfilenames && count < VOTE_POOL; i++ )
++		{
++			char name[64];
++			int j;
++
++			COM_FileBase( search->filenames[i], name, sizeof( name ));
++
++			if( !CL_Rank_SafeMapName( name ) || !Q_stricmp( name, clgame.mapname ))
++				continue;
++
++			for( j = 0; j < count && Q_stricmp( pool[j], name ); j++ );
++
++			if( j == count )
++				Q_strncpy( pool[count++], name, sizeof( pool[0] ));
++		}
++
++		Mem_Free( search );
++	}
++
++	// the only defusal map is played again, otherwise rating would stop
++	if( !count )
++		Q_strncpy( pool[count++], clgame.mapname, sizeof( pool[0] ));
++
++	rank.num_maps = Q_min( VOTE_MAPS, count );
++
++	for( int i = 0; i < rank.num_maps; i++ )
++	{
++		const int pick = COM_RandomLong( 0, count - 1 );
++
++		Q_strncpy( rank.maps[i], pool[pick], sizeof( rank.maps[0] ));
++		memmove( pool[pick], pool[--count], sizeof( pool[0] ));
++
++		// temporary buttons, never saved to touch config
++		const float x = 0.2f + i * 0.2f;
++
++		Cbuf_AddTextf( "touch_addbutton \"fxv_%i\" \"#%i: %s\" \"say %i\" %f 0.84 %f 0.93 255 180 0 255 %i\n",
++			i, i + 1, rank.maps[i], i + 1, x, x + 0.19f, TOUCH_FL_CLIENT | TOUCH_FL_NOEDIT );
++	}
++
++	rank.voting = true;
++	rank.vote_end = host.realtime + bound( 5.0f, cl_rank_votetime.value, 60.0f );
++	rank.vote_tell = host.realtime + 4.0; // let them read their rating first
++	rank.show_until = rank.vote_end;
++	SV_Practice_OpenVote( true );
++}
++
++static void CL_Rank_CountVotes( int votes[VOTE_MAPS] )
++{
++	memset( votes, 0, sizeof( votes[0] ) * VOTE_MAPS );
++
++	for( int i = 1; i <= cl.maxclients && i <= MAX_CLIENTS; i++ )
++	{
++		const int vote = SV_Practice_Vote( i );
++
++		if( vote >= 1 && vote <= rank.num_maps )
++			votes[vote - 1]++;
++	}
++}
++
++// called every frame
++static void CL_Rank_VoteFrame( void )
++{
++	int votes[VOTE_MAPS];
++
++	if( !rank.voting )
++		return;
++
++	if( !CL_Rank_Active( ))
++	{
++		CL_Rank_CloseVote();
++		return;
++	}
++
++	if( host.realtime >= rank.vote_end )
++	{
++		int best[VOTE_MAPS], num = 0, most = 0;
++
++		CL_Rank_CountVotes( votes );
++
++		for( int i = 0; i < rank.num_maps; i++ )
++		{
++			if( votes[i] > most )
++			{
++				most = votes[i];
++				num = 0;
++			}
++
++			if( votes[i] == most )
++				best[num++] = i;
++		}
++
++		// ties and empty votes are decided by chance
++		const char *map = rank.maps[best[COM_RandomLong( 0, num - 1 )]];
++
++		CL_Rank_CloseVote();
++		Cbuf_AddTextf( "changelevel %s\n", map );
++		return;
++	}
++
++	if( host.realtime >= rank.vote_tell )
++	{
++		char text[256];
++		int len = Q_snprintf( text, sizeof( text ), "VOTE MAP: go so vao chat\n" );
++
++		for( int i = 0; i < rank.num_maps; i++ )
++			len += Q_snprintf( text + len, sizeof( text ) - len, "%i = %s\n", i + 1, rank.maps[i] );
++
++		rank.vote_tell = host.realtime + 5.0;
++
++		for( int i = 1; i <= cl.maxclients && i <= MAX_CLIENTS; i++ )
++		{
++			if( i != cl.playernum + 1 && !SV_Practice_Vote( i ))
++				SV_Practice_Tell( i, text );
++		}
++	}
++}
++
++// winner is SIDE_NONE for a draw
++static void CL_Rank_RoundEnd( int winner )
++{
++	int damage[MAX_CLIENTS + 1];
++	int count[3] = { 0 };
++
++	for( int i = 1; i <= cl.maxclients && i <= MAX_CLIENTS; i++ )
++	{
++		damage[i] = SV_Practice_TakeDamage( i );
++
++		if( cl.players[i - 1].name[0] )
++			count[CL_Team_Side( i )]++;
++	}
++
++	// nobody to play against
++	if( !count[SIDE_CT] || !count[SIDE_T] )
++		return;
++
++	if( winner != SIDE_NONE )
++		rank.wins[winner]++;
++
++	rank.final = winner != SIDE_NONE && rank.wins[winner] >= CL_Rank_WinRounds();
++	rank.winner = winner;
++	rank.num_rows = 0;
++	rank.show_until = host.realtime + cl_rank_summary_time.value;
++
++	for( int i = 1; i <= cl.maxclients && i <= MAX_CLIENTS; i++ )
++	{
++		const int side = CL_Team_Side( i );
++		const char *name = cl.players[i - 1].name;
++
++		if( !name[0] )
++			continue;
++
++		// another player took this place
++		if( Q_strcmp( rank.match[i].name, name ))
++		{
++			memset( &rank.match[i], 0, sizeof( rank.match[i] ));
++			Q_strncpy( rank.match[i].name, name, sizeof( rank.match[i].name ));
++		}
++
++		rank.match[i].kills += rank.stats[i].kills;
++		rank.match[i].deaths += rank.stats[i].deaths;
++		rank.match[i].headshots += rank.stats[i].headshots;
++		rank.match[i].damage += damage[i];
++
++		if( !side )
++			continue;
++
++		if( rank.final )
++			CL_Rank_AddRow( i, side, name, rank.match[i].kills, rank.match[i].deaths, rank.match[i].headshots, rank.match[i].damage );
++		else CL_Rank_AddRow( i, side, name, rank.stats[i].kills, rank.stats[i].deaths, rank.stats[i].headshots, damage[i] );
++	}
++
++	if( rank.final )
++	{
++		rank.over = true;
++		CL_Rank_Rate( winner );
++		CL_Rank_StartVote();
++	}
++}
++
++void CL_Rank_UserMessage( const char *name, const byte *buf, int size )
++{
++	CL_Rank_CheckServer();
++
++	if( !CL_Rank_Active( ))
++	{
++		// give bots their usual habits back
++		if( rank.styled && SV_Active( ))
++		{
++			rank.styled = false;
++			Cbuf_AddText( "yb_camping_allowed 1\nyb_walking_allowed 1\n" );
++		}
++		return;
++	}
++
++	if( !Q_strcmp( name, "TextMsg" ) && size >= 2 )
++	{
++		char code[32];
++
++		Q_strncpy( code, (const char *)buf + 1, Q_min( sizeof( code ), (size_t)size ));
++
++		// score starts from zero again
++		if( !Q_strcmp( code, "#Game_Commencing" ) || !Q_strcmp( code, "#Game_will_restart_in" ))
++			CL_Rank_ResetMatch();
++
++		return;
++	}
++
++	if( rank.over )
++		return;
++
++	if( !Q_strcmp( name, "RoundTime" ))
++	{
++		// also sent when freeze time ends
++		if( !rank.round_open )
++		{
++			rank.round_open = true;
++			rank.show_until = 0;
++			CL_Rank_ClearRound();
++
++			// the map must not change before the match ends
++			if( !rank.started )
++			{
++				rank.started = true;
++				Cbuf_AddText( "mp_timelimit 0\nmp_maxrounds 0\nmp_winlimit 0\n" );
++			}
++
++			if( rank.level < 0 )
++				CL_Rank_SetupBots();
++		}
++	}
++	else if( !Q_strcmp( name, "DeathMsg" ) && size >= 3 )
++	{
++		const int killer = buf[0], victim = buf[1];
++
++		if( victim < 1 || victim > MAX_CLIENTS )
++			return;
++
++		rank.stats[victim].deaths++;
++
++		if( killer >= 1 && killer <= MAX_CLIENTS && CL_Team_Side( killer ) != CL_Team_Side( victim ))
++		{
++			rank.stats[killer].kills++;
++			rank.stats[killer].headshots += buf[2] != 0;
++		}
++	}
++	else if( !Q_strcmp( name, "SendAudio" ) && size >= 3 && rank.round_open )
++	{
++		char code[32];
++		int winner;
++
++		Q_strncpy( code, (const char *)buf + 1, Q_min( sizeof( code ), (size_t)size ));
++
++		if( !Q_strcmp( code, "%!MRAD_ctwin" ))
++			winner = SIDE_CT;
++		else if( !Q_strcmp( code, "%!MRAD_terwin" ))
++			winner = SIDE_T;
++		else if( !Q_strcmp( code, "%!MRAD_rounddraw" ))
++			winner = SIDE_NONE;
++		else return;
++
++		rank.round_open = false;
++		CL_Rank_RoundEnd( winner );
++
++		if( !rank.over )
++			CL_Rank_SetupBots(); // for the next round
++	}
++}
++
++static int CL_Rank_Compare( const void *a, const void *b )
++{
++	const rank_row_t *x = a, *y = b;
++
++	if( x->side != y->side )
++		return x->side - y->side;
++
++	return y->damage - x->damage;
++}
++
++static void SCR_Rank_Text( int x, int y, const char *text, int r, int g, int b )
++{
++	rgba_t color;
++
++	MakeRGBA( color, r, g, b, 255 );
++	Con_DrawString( x, y, text, color );
++}
++
++void SCR_DrawRankSummary( void )
++{
++	static const char *const columns[] = { "K", "D", "HS", "DMG", "ELO" };
++	rank_row_t sorted[MAX_CLIENTS];
++	int line;
++
++	if( cls.state != ca_active )
++		return;
++
++	CL_Rank_CheckServer();
++	CL_Rank_VoteFrame();
++
++	if( !cl_rank.value || host.realtime >= rank.show_until )
++		return;
++
++	Con_DrawStringLen( "A", NULL, &line );
++
++	const int width = refState.width * 0.62f;
++	const int x = ( refState.width - width ) / 2;
++	const int top = refState.height * 0.2f;
++	const int max_rows = ( refState.height * 0.55f ) / line - 2;
++	const int num = Q_min( rank.num_rows, max_rows );
++	const int stats_x = x + width * 0.4f;
++	const int stats_w = width * 0.11f;
++	char text[64];
++
++	memcpy( sorted, rank.rows, sizeof( sorted[0] ) * rank.num_rows );
++	qsort( sorted, rank.num_rows, sizeof( sorted[0] ), CL_Rank_Compare );
++
++	ref.dllFuncs.FillRGBA( kRenderTransTexture, x - 8, top - 8, width + 16, line * ( num + 2 ) + 16, 0, 0, 0, 200 );
++
++	Q_snprintf( text, sizeof( text ), "%s  CT %i - %i T",
++		rank.winner == SIDE_NONE ? "ROUND HOA" : rank.winner == SIDE_CT ? ( rank.final ? "CT THANG TRAN" : "CT THANG ROUND" )
++		: ( rank.final ? "T THANG TRAN" : "T THANG ROUND" ), rank.wins[SIDE_CT], rank.wins[SIDE_T] );
++	SCR_Rank_Text( x, top, text, 255, 180, 0 );
++
++	if( rank.level >= 0 && cl_rank_bots.value )
++	{
++		Q_snprintf( text, sizeof( text ), "Bot muc %i/4", rank.level );
++		SCR_Rank_Text( stats_x + stats_w * 3, top, text, 180, 180, 180 );
++	}
++
++	for( int i = 0; i < ARRAYSIZE( columns ); i++ )
++		SCR_Rank_Text( stats_x + stats_w * i, top + line, columns[i], 180, 180, 180 );
++
++	for( int i = 0; i < num; i++ )
++	{
++		const rank_row_t *row = &sorted[i];
++		const int y = top + line * ( i + 2 );
++		const int r = row->side == SIDE_CT ? 110 : 240;
++		const int g = row->side == SIDE_CT ? 170 : 170;
++		const int b = row->side == SIDE_CT ? 255 : 70;
++		const int values[] = { row->kills, row->deaths, row->headshots, row->damage };
++
++		Q_snprintf( text, sizeof( text ), "%.18s%s", row->name, row->bot ? " [bot]" : "" );
++		SCR_Rank_Text( x, y, text, r, g, b );
++
++		for( int j = 0; j < ARRAYSIZE( values ); j++ )
++		{
++			Q_snprintf( text, sizeof( text ), "%i", values[j] );
++			SCR_Rank_Text( stats_x + stats_w * j, y, text, 235, 235, 235 );
++		}
++
++		if( !row->bot )
++		{
++			// rating changes only when the match ends
++			if( rank.final )
++				Q_snprintf( text, sizeof( text ), "%i (%+i) %s", row->rating, row->delta, CL_Rank_Title( row->rating ));
++			else Q_snprintf( text, sizeof( text ), "%i %s", row->rating, CL_Rank_Title( row->rating ));
++			SCR_Rank_Text( stats_x + stats_w * 4, y, text, row->delta < 0 ? 255 : 120, row->delta < 0 ? 90 : 230, 90 );
++		}
++	}
++
++	if( rank.voting )
++	{
++		int votes[VOTE_MAPS];
++
++		CL_Rank_CountVotes( votes );
++		Q_snprintf( text, sizeof( text ), "VOTE MAP (%is)", (int)ceil( rank.vote_end - host.realtime ));
++		SCR_Rank_Text( refState.width * 0.2f, refState.height * 0.8f - line, text, 255, 180, 0 );
++
++		for( int i = 0; i < rank.num_maps; i++ )
++		{
++			Q_snprintf( text, sizeof( text ), "%i phieu", votes[i] );
++			SCR_Rank_Text( refState.width * ( 0.2f + i * 0.2f ), refState.height * 0.8f, text, 235, 235, 235 );
++		}
++	}
++}
++
++static void CL_Rank_f( void )
++{
++	CL_Rank_Load();
++
++	if( !rank.num_records )
++	{
++		Con_Printf( "no ranked matches yet, set cl_rank 1 and create a game on a de_ map\n" );
++		return;
++	}
++
++	for( int i = 0; i < rank.num_records; i++ )
++	{
++		const rank_record_t *r = &rank.records[i];
++
++		Con_Printf( "%s: %i (%s), matches %i, wins %i, K %i, D %i\n", r->name, r->rating, CL_Rank_Title( r->rating ), r->rounds, r->wins, r->kills, r->deaths );
++	}
++}
++
++static void CL_RankReset_f( void )
++{
++	rank.loaded = true;
++	rank.num_records = 0;
++	rank.level = -1;
++	CL_Rank_Save();
++	Con_Printf( "all ratings removed\n" );
++}
++
++void CL_FXRank_Init( void )
++{
++	Cvar_RegisterVariable( &cl_rank );
++	Cvar_RegisterVariable( &cl_rank_bots );
++	Cvar_RegisterVariable( &cl_rank_botstyle );
++	Cvar_RegisterVariable( &cl_rank_summary_time );
++	Cvar_RegisterVariable( &cl_rank_winrounds );
++	Cvar_RegisterVariable( &cl_rank_votetime );
++	Cmd_AddRestrictedCommand( "rank", CL_Rank_f, "show saved ratings" );
++	Cmd_AddRestrictedCommand( "rank_reset", CL_RankReset_f, "remove all ratings" );
++	rank.level = -1;
++}
+diff --git a/engine/client/cl_fxservers.c b/engine/client/cl_fxservers.c
+new file mode 100644
+index 0000000..528d3af
+--- /dev/null
++++ b/engine/client/cl_fxservers.c
+@@ -0,0 +1,271 @@
++/*
++cl_fxservers.c - own servers shown in the Direct tab of server browser
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++*/
++
++#include "common.h"
++#include "client.h"
++
++#define DIRECT_FILE    "directservers.lst" // lines like "address:port gs"
++#define DIRECT_SERVERS 64
++
++typedef struct
++{
++	char address[128];
++	qboolean goldsrc;
++} directserver_t;
++
++static directserver_t servers[DIRECT_SERVERS];
++static int numservers;
++
++// read it every time, so manual edits of the file are picked up
++static void CL_Direct_Load( void )
++{
++	char *file = (char *)FS_LoadFile( DIRECT_FILE, NULL, true );
++	char *p = file;
++	char token[MAX_TOKEN];
++
++	numservers = 0;
++
++	if( !file )
++		return;
++
++	while( numservers < DIRECT_SERVERS && ( p = COM_ParseFile( p, token, sizeof( token ))))
++	{
++		directserver_t *s = &servers[numservers];
++
++		// protocol word belongs to the previous address
++		if( !Q_stricmp( token, "gs" ) || !Q_strcmp( token, "49" ))
++		{
++			if( numservers )
++				servers[numservers - 1].goldsrc = !Q_stricmp( token, "gs" );
++			continue;
++		}
++
++		Q_strncpy( s->address, token, sizeof( s->address ));
++		s->goldsrc = true;
++		numservers++;
++	}
++
++	Mem_Free( file );
++}
++
++// quick join waits for answers and takes the fullest server with a free slot
++static struct
++{
++	double   until; // 0 - not searching
++	netadr_t adr[DIRECT_SERVERS];
++	int      num;
++	netadr_t best;
++	qboolean goldsrc;
++	int      players; // -1 - nothing found yet
++} join;
++
++static void CL_Direct_Save( void )
++{
++	file_t *f = FS_Open( DIRECT_FILE, "w", true );
++
++	if( !f )
++	{
++		Con_Printf( S_ERROR "can't write %s\n", DIRECT_FILE );
++		return;
++	}
++
++	for( int i = 0; i < numservers; i++ )
++		FS_Printf( f, "\"%s\" %s\n", servers[i].address, servers[i].goldsrc ? "gs" : "49" );
++
++	FS_Close( f );
++}
++
++// replies are added by menu to the tab which is being refreshed
++void CL_FXServers_Query( void )
++{
++	CL_Direct_Load();
++	join.num = 0;
++
++	for( int i = 0; i < numservers; i++ )
++	{
++		netadr_t adr = { 0 };
++
++		if( !NET_StringToAdr( servers[i].address, &adr ))
++		{
++			Con_Printf( S_WARN "direct server: bad address %s\n", servers[i].address );
++			continue;
++		}
++
++		if( adr.port == 0 )
++			adr.port = MSG_BigShort( PORT_SERVER );
++
++		NET_QueryServerByAddress( adr, servers[i].goldsrc ? PROTO_GOLDSRC : PROTO_CURRENT );
++		join.adr[join.num++] = adr;
++	}
++}
++
++// every answer of a server comes here
++void CL_FXServers_Reply( netadr_t from, const char *info )
++{
++	int i;
++
++	if( !join.until )
++		return;
++
++	for( i = 0; i < join.num && !NET_CompareAdr( join.adr[i], from ); i++ );
++
++	if( i == join.num )
++		return; // not from own list
++
++	const int players = Q_atoi( Info_ValueForKey( info, "numcl" ));
++
++	if( players >= Q_atoi( Info_ValueForKey( info, "maxcl" )))
++		return; // full
++
++	if( Q_atoi( Info_ValueForKey( info, "password" )) || Q_stricmp( Info_ValueForKey( info, "gamedir" ), GI->gamefolder ))
++		return;
++
++	if( players > join.players )
++	{
++		join.players = players;
++		join.best = from;
++		join.goldsrc = Q_atoi( Info_ValueForKey( info, "gs" )) != 0;
++	}
++}
++
++void CL_FXServers_Frame( void )
++{
++	if( !join.until || host.realtime < join.until )
++		return;
++
++	join.until = 0;
++
++	if( join.players < 0 )
++	{
++		Con_Printf( "quickjoin: no server of your list has a free slot or answers\n" );
++		return;
++	}
++
++	Con_Printf( "quickjoin: %s, %i players\n", NET_AdrToString( join.best ), join.players );
++	Cbuf_AddTextf( "connect %s %s\n", NET_AdrToString( join.best ), join.goldsrc ? "gs" : "49" );
++}
++
++static void CL_QuickJoin_f( void )
++{
++	NET_Config( true, false );
++	CL_FXServers_Query();
++
++	if( !join.num )
++	{
++		Con_Printf( "quickjoin uses your server list, add servers with direct_add <ip:port>\n" );
++		return;
++	}
++
++	join.players = -1;
++	join.until = host.realtime + 2.0;
++	Con_Printf( "quickjoin: asking %i servers...\n", join.num );
++}
++
++static int CL_Direct_Find( const char *address )
++{
++	for( int i = 0; i < numservers; i++ )
++	{
++		if( !Q_stricmp( servers[i].address, address ))
++			return i;
++	}
++
++	return -1;
++}
++
++static void CL_DirectAdd_f( void )
++{
++	netadr_t adr = { 0 };
++
++	if( Cmd_Argc() < 2 || Cmd_Argc() > 3 )
++	{
++		Con_Printf( S_USAGE "direct_add <ip:port> [gs|49]\n" );
++		return;
++	}
++
++	const char *address = Cmd_Argv( 1 );
++
++	NET_Config( true, false );
++
++	if( Q_strchr( address, '"' ) || Q_strlen( address ) >= sizeof( servers[0].address ) || !NET_StringToAdr( address, &adr ))
++	{
++		Con_Printf( "bad address: %s\n", address );
++		return;
++	}
++
++	CL_Direct_Load();
++
++	int i = CL_Direct_Find( address );
++
++	if( i < 0 )
++	{
++		if( numservers >= DIRECT_SERVERS )
++		{
++			Con_Printf( "list is full\n" );
++			return;
++		}
++		i = numservers++;
++	}
++
++	Q_strncpy( servers[i].address, address, sizeof( servers[i].address ));
++	servers[i].goldsrc = Q_strcmp( Cmd_Argv( 2 ), "49" ) != 0;
++	CL_Direct_Save();
++	Con_Printf( "added %s (%s)\n", address, servers[i].goldsrc ? "gs" : "49" );
++}
++
++static void CL_DirectRemove_f( void )
++{
++	if( Cmd_Argc() != 2 )
++	{
++		Con_Printf( S_USAGE "direct_remove <ip:port|number>\n" );
++		return;
++	}
++
++	CL_Direct_Load();
++
++	int i = CL_Direct_Find( Cmd_Argv( 1 ));
++
++	// number from direct_list
++	if( i < 0 && Q_isdigit( Cmd_Argv( 1 )))
++		i = Q_atoi( Cmd_Argv( 1 )) - 1;
++
++	if( i < 0 || i >= numservers )
++	{
++		Con_Printf( "not found, see direct_list\n" );
++		return;
++	}
++
++	Con_Printf( "removed %s\n", servers[i].address );
++	memmove( &servers[i], &servers[i + 1], ( numservers - i - 1 ) * sizeof( servers[0] ));
++	numservers--;
++	CL_Direct_Save();
++}
++
++static void CL_DirectList_f( void )
++{
++	CL_Direct_Load();
++
++	for( int i = 0; i < numservers; i++ )
++		Con_Printf( "%i. %s (%s)\n", i + 1, servers[i].address, servers[i].goldsrc ? "gs" : "49" );
++
++	if( !numservers )
++		Con_Printf( "list is empty, use direct_add <ip:port>\n" );
++}
++
++void CL_FXServers_Init( void )
++{
++	Cmd_AddRestrictedCommand( "quickjoin", CL_QuickJoin_f, "join the fullest server of your list" );
++	Cmd_AddRestrictedCommand( "direct_add", CL_DirectAdd_f, "add server to the Direct tab" );
++	Cmd_AddRestrictedCommand( "direct_remove", CL_DirectRemove_f, "remove server from the Direct tab" );
++	Cmd_AddRestrictedCommand( "direct_list", CL_DirectList_f, "list own servers of the Direct tab" );
++}
+diff --git a/engine/client/cl_fxteam.c b/engine/client/cl_fxteam.c
+new file mode 100644
+index 0000000..11210b0
+--- /dev/null
++++ b/engine/client/cl_fxteam.c
+@@ -0,0 +1,472 @@
++/*
++cl_fxteam.c - team bar on top of the screen and tags above teammates
++
++Health, weapons and the bomb are only ever shown for own team.
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++*/
++
++#include "common.h"
++#include "client.h"
++#include "pm_defs.h"
++
++// flags of ScoreAttrib message
++#define ATTRIB_DEAD BIT( 0 )
++#define ATTRIB_BOMB BIT( 1 )
++
++enum
++{
++	TEAM_NONE = 0,
++	TEAM_CT,
++	TEAM_T,
++};
++
++static CVAR_DEFINE_AUTO( cl_teambar, "0", FCVAR_ARCHIVE, "show both teams and round score on top of the screen" );
++static CVAR_DEFINE_AUTO( cl_teambar_size, "1", FCVAR_ARCHIVE, "team bar scale" );
++static CVAR_DEFINE_AUTO( cl_teamtags, "0", FCVAR_ARCHIVE, "show name, health and weapon above teammates" );
++
++static struct
++{
++	int    servercount; // to forget everything on a new server
++	int    score[3];
++	double round_end;
++	qboolean planted;
++
++	struct
++	{
++		byte team;
++		byte attrib;
++		int  health;      // 0 - unknown, -1 - hidden by server
++		int  kills;       // in this round
++		char weapon[16];  // last seen
++	} players[MAX_CLIENTS + 1];
++} team;
++
++static void CL_Team_CheckServer( void )
++{
++	if( team.servercount == cl.servercount )
++		return;
++
++	memset( &team, 0, sizeof( team ));
++	team.servercount = cl.servercount;
++}
++
++static int CL_Team_FromName( const char *name )
++{
++	if( !Q_strcmp( name, "CT" ))
++		return TEAM_CT;
++
++	if( !Q_strcmp( name, "TERRORIST" ))
++		return TEAM_T;
++
++	return TEAM_NONE;
++}
++
++// 0 - spectator, 1 - counter-terrorist, 2 - terrorist
++int CL_Team_Side( int index )
++{
++	CL_Team_CheckServer();
++
++	if( index < 1 || index > MAX_CLIENTS )
++		return TEAM_NONE;
++
++	return team.players[index].team;
++}
++
++void CL_TeamBar_UserMessage( const char *name, const byte *buf, int size )
++{
++	char text[32];
++
++	CL_Team_CheckServer();
++
++	if( size < 2 )
++		return;
++
++	const int index = buf[0];
++	const qboolean player = index >= 1 && index <= MAX_CLIENTS;
++
++	if( !Q_strcmp( name, "TeamInfo" ) && player )
++	{
++		Q_strncpy( text, (const char *)buf + 1, Q_min( sizeof( text ), (size_t)size ));
++		team.players[index].team = CL_Team_FromName( text );
++	}
++	else if( !Q_strcmp( name, "ScoreAttrib" ) && player )
++	{
++		// respawned players have unknown health again
++		if( FBitSet( team.players[index].attrib, ATTRIB_DEAD ) && !FBitSet( buf[1], ATTRIB_DEAD ))
++			team.players[index].health = 0;
++
++		if( FBitSet( buf[1], ATTRIB_DEAD ))
++			team.players[index].weapon[0] = 0;
++
++		team.players[index].attrib = buf[1];
++	}
++	else if( !Q_strcmp( name, "HealthInfo" ) && player && size >= 5 )
++	{
++		team.players[index].health = (int)((uint)buf[1] | (uint)buf[2] << 8 | (uint)buf[3] << 16 | (uint)buf[4] << 24 );
++	}
++	else if( !Q_strcmp( name, "TeamScore" ))
++	{
++		const int len = Q_strnlen( (const char *)buf, size );
++
++		if( len + 3 > size || len >= sizeof( text ))
++			return;
++
++		Q_strncpy( text, (const char *)buf, sizeof( text ));
++		team.score[CL_Team_FromName( text )] = buf[len + 1] | buf[len + 2] << 8;
++	}
++	else if( !Q_strcmp( name, "RoundTime" ))
++	{
++		team.round_end = cl.time + ( buf[0] | buf[1] << 8 );
++		team.planted = false;
++
++		// sent on every new round
++		for( int i = 1; i <= MAX_CLIENTS; i++ )
++			team.players[i].kills = 0;
++	}
++	else if( !Q_strcmp( name, "DeathMsg" ))
++	{
++		const int victim = buf[1];
++
++		// don't count suicides and team kills
++		if( player && victim >= 1 && victim <= MAX_CLIENTS && team.players[index].team != team.players[victim].team )
++			team.players[index].kills++;
++	}
++	else if( !Q_strcmp( name, "SendAudio" ) && size >= 3 )
++	{
++		Q_strncpy( text, (const char *)buf + 1, Q_min( sizeof( text ), (size_t)size ));
++
++		if( !Q_strcmp( text, "%!MRAD_BOMBPL" ))
++			team.planted = true;
++	}
++}
++
++// turns "models/p_ak47.mdl" into "AK47"
++static void CL_Team_WeaponName( const char *model, char *out, size_t size )
++{
++	const char *p = Q_strrchr( model, '/' );
++
++	p = p ? p + 1 : model;
++
++	if( !Q_strncmp( p, "p_", 2 ))
++		p += 2;
++
++	if( !Q_strncmp( p, "shield_", 7 ))
++		p += 7;
++
++	Q_strncpy( out, p, size );
++
++	for( char *c = out; *c; c++ )
++	{
++		if( *c == '.' )
++		{
++			*c = 0;
++			break;
++		}
++
++		*c = toupper( *c );
++	}
++}
++
++static qboolean CL_Team_EntityIsFresh( const cl_entity_t *ent )
++{
++	return ent && ent->model && ent->curstate.messagenum == cl.parsecount;
++}
++
++static int CL_Team_Update( int index )
++{
++	int health = team.players[index].health;
++	const char *model = NULL;
++
++	if( index == cl.playernum + 1 )
++		health = cl.local.health;
++
++#if !XASH_DEDICATED
++	// on own server it is known for sure
++	if( SV_Active( ))
++		SV_Practice_PlayerStatus( index, &health, &model );
++#endif
++
++	if( !model )
++	{
++		const cl_entity_t *ent = CL_GetEntityByIndex( index );
++
++		if( CL_Team_EntityIsFresh( ent ) && ent->curstate.weaponmodel )
++		{
++			const model_t *weapon = CL_ModelHandle( ent->curstate.weaponmodel );
++
++			if( weapon )
++				model = weapon->name;
++		}
++	}
++
++	if( model && model[0] )
++		CL_Team_WeaponName( model, team.players[index].weapon, sizeof( team.players[index].weapon ));
++
++	return health;
++}
++
++static void SCR_Team_Rect( float x, float y, float w, float h, int r, int g, int b, int a )
++{
++	ref.dllFuncs.FillRGBA( kRenderTransTexture, x, y, w, h, r, g, b, a );
++}
++
++// draws centered text cut to the given width, returns line height
++static int SCR_Team_Text( int cx, int y, const char *text, int maxwidth, int r, int g, int b )
++{
++	char buf[64];
++	int width, height;
++	rgba_t color;
++
++	Q_strncpy( buf, text, sizeof( buf ));
++	Con_DrawStringLen( buf, &width, &height );
++
++	for( int len = strlen( buf ); width > maxwidth && len > 1; )
++	{
++		// don't leave half of a UTF-8 character
++		do
++		{
++			len--;
++		} while( len > 0 && (( (byte)buf[len] & 0xC0 ) == 0x80 ));
++
++		buf[len] = 0;
++		Con_DrawStringLen( buf, &width, NULL );
++	}
++
++	MakeRGBA( color, r, g, b, 255 );
++	Con_DrawString( cx - width / 2, y, buf, color );
++
++	return height;
++}
++
++static void SCR_Team_Card( int index, int x, int y, int width, int height, qboolean own_team, int side )
++{
++	const qboolean dead = FBitSet( team.players[index].attrib, ATTRIB_DEAD ) != 0;
++	const int r = side == TEAM_CT ? 80 : 230;
++	const int g = side == TEAM_CT ? 150 : 150;
++	const int b = side == TEAM_CT ? 255 : 50;
++	const int cx = x + width / 2;
++	const int bar = Q_max( 2, height / 14 );
++
++	SCR_Team_Rect( x, y, width, height, 0, 0, 0, dead ? 90 : 160 );
++	SCR_Team_Rect( x, y, width, bar, r, g, b, dead ? 60 : 255 );
++
++	const int gray = dead ? 120 : 235;
++	int line = y + bar + 1;
++
++	line += SCR_Team_Text( cx, line, cl.players[index - 1].name, width - 4, gray, gray, gray );
++
++	if( team.players[index].kills > 0 )
++	{
++		char text[16];
++
++		// skulls of CS2 are shown as red kill counter under the card
++		Q_snprintf( text, sizeof( text ), "x%i", team.players[index].kills );
++		SCR_Team_Text( cx, y + height + 1, text, width, 255, 80, 80 );
++	}
++
++	if( dead )
++	{
++		SCR_Team_Text( cx, line, "X", width, 200, 60, 60 );
++		return;
++	}
++
++	if( !own_team )
++		return;
++
++	const int health = CL_Team_Update( index );
++
++	if( health > 0 )
++	{
++		char text[8];
++
++		Q_snprintf( text, sizeof( text ), "%i", health );
++		line += SCR_Team_Text( cx, line, text, width - 4, health > 50 ? 120 : 255, health > 25 ? 230 : 80, 90 );
++		SCR_Team_Rect( x, y + height - bar, width * Q_min( health, 100 ) / 100, bar, 120, 230, 90, 255 );
++	}
++
++	if( team.players[index].weapon[0] )
++		line += SCR_Team_Text( cx, line, team.players[index].weapon, width - 4, 200, 200, 200 );
++
++	if( FBitSet( team.players[index].attrib, ATTRIB_BOMB ) && Q_strcmp( team.players[index].weapon, "C4" ))
++		SCR_Team_Text( cx, line, "C4", width - 4, 255, 220, 0 );
++}
++
++static void SCR_DrawTeamBar( int own )
++{
++	const float scale = bound( 0.5f, cl_teambar_size.value, 2.0f );
++	const int center_width = refState.height * 0.14f * scale;
++	const int cx = refState.width / 2;
++	int count[3] = { 0 }, alive[3] = { 0 };
++	char text[32];
++	int line_height;
++
++	// name, health, weapon and bomb
++	Con_DrawStringLen( "A", NULL, &line_height );
++
++	const int card_height = line_height * 4 + 8;
++
++	for( int i = 1; i <= cl.maxclients && i <= MAX_CLIENTS; i++ )
++	{
++		const int side = team.players[i].team;
++
++		if( !side || !cl.players[i - 1].name[0] )
++			continue;
++
++		count[side]++;
++
++		if( !FBitSet( team.players[i].attrib, ATTRIB_DEAD ))
++			alive[side]++;
++	}
++
++	// counter-terrorists grow to the left, terrorists to the right
++	for( int side = TEAM_CT; side <= TEAM_T; side++ )
++	{
++		if( !count[side] )
++			continue;
++
++		const int width = Q_min( refState.height * 0.09f * scale, refState.width * 0.3f / count[side] );
++		int n = 0;
++
++		for( int i = 1; i <= cl.maxclients && i <= MAX_CLIENTS; i++ )
++		{
++			if( team.players[i].team != side || !cl.players[i - 1].name[0] )
++				continue;
++
++			const int x = side == TEAM_CT ? cx - center_width / 2 - ( n + 1 ) * width : cx + center_width / 2 + n * width;
++
++			SCR_Team_Card( i, x + 1, 0, width - 2, card_height, own == side, side );
++			n++;
++		}
++	}
++
++	SCR_Team_Rect( cx - center_width / 2, 0, center_width, card_height, 0, 0, 0, 190 );
++
++	int line = 2;
++
++	if( team.planted )
++	{
++		line += SCR_Team_Text( cx, line, "BOMB", center_width, 255, 60, 60 );
++	}
++	else
++	{
++		const int left = Q_max( 0, (int)ceil( team.round_end - cl.time ));
++
++		Q_snprintf( text, sizeof( text ), "%i:%02i", left / 60, left % 60 );
++		line += SCR_Team_Text( cx, line, text, center_width, 255, 255, 255 );
++	}
++
++	Q_snprintf( text, sizeof( text ), "%i", team.score[TEAM_CT] );
++	SCR_Team_Text( cx - center_width / 4, line, text, center_width / 2, 80, 150, 255 );
++	Q_snprintf( text, sizeof( text ), "%i", team.score[TEAM_T] );
++	line += SCR_Team_Text( cx + center_width / 4, line, text, center_width / 2, 230, 150, 50 );
++
++	Q_snprintf( text, sizeof( text ), "%i vs %i", alive[TEAM_CT], alive[TEAM_T] );
++	SCR_Team_Text( cx, line, text, center_width, 200, 200, 200 );
++}
++
++static void SCR_DrawTeamTags( int own )
++{
++	vec3_t eye;
++
++	VectorAdd( cl.simorg, cl.viewheight, eye );
++
++	for( int i = 1; i <= cl.maxclients && i <= MAX_CLIENTS; i++ )
++	{
++		if( i == cl.playernum + 1 || i == cl.viewentity || team.players[i].team != own )
++			continue;
++
++		if( FBitSet( team.players[i].attrib, ATTRIB_DEAD ) || !cl.players[i - 1].name[0] )
++			continue;
++
++		const cl_entity_t *ent = CL_GetEntityByIndex( i );
++
++		if( !CL_Team_EntityIsFresh( ent ) || FBitSet( ent->curstate.effects, EF_NODRAW ))
++			continue;
++
++		vec3_t head, screen;
++
++		VectorCopy( ent->origin, head );
++		head[2] += 42.0f;
++
++		// some servers put enemies into the same team, never show anyone
++		// through walls there
++		if( !SV_Active( ))
++		{
++			pmtrace_t tr = CL_TraceLine( eye, head, PM_WORLD_ONLY );
++
++			if( tr.fraction < 1.0f )
++				continue;
++		}
++
++		if( ref.dllFuncs.WorldToScreen( head, screen ))
++			continue;
++
++		const int x = clgame.viewport[0] + clgame.viewport[2] * 0.5f * ( 1.0f + screen[0] );
++		const int y = clgame.viewport[1] + clgame.viewport[3] * 0.5f * ( 1.0f - screen[1] );
++
++		if( x < 0 || x > refState.width || y < 0 || y > refState.height )
++			continue;
++
++		const int health = CL_Team_Update( i );
++		const qboolean bomb = FBitSet( team.players[i].attrib, ATTRIB_BOMB ) != 0
++			&& Q_strcmp( team.players[i].weapon, "C4" );
++		const int maxwidth = refState.width / 5;
++		char info[64];
++		int line_height;
++
++		Con_DrawStringLen( "A", NULL, &line_height );
++
++		// lines go up from the head
++		int line = y - line_height;
++
++		SCR_Team_Rect( x - 3, y - 2, 6, 4, 100, 255, 100, 255 );
++
++		if( team.players[i].weapon[0] || bomb )
++		{
++			Q_snprintf( info, sizeof( info ), "%s%s", team.players[i].weapon, bomb ? " +C4" : "" );
++			SCR_Team_Text( x, line, info, maxwidth, bomb ? 255 : 220, 220, bomb ? 0 : 220 );
++			line -= line_height;
++		}
++
++		if( health > 0 )
++		{
++			Q_snprintf( info, sizeof( info ), "%i%%", health );
++			SCR_Team_Text( x, line, info, maxwidth, health > 50 ? 120 : 255, health > 25 ? 230 : 80, 90 );
++			line -= line_height;
++		}
++
++		SCR_Team_Text( x, line, cl.players[i - 1].name, maxwidth, 255, 220, 90 );
++	}
++}
++
++void SCR_DrawTeamInfo( void )
++{
++	if( cls.state != ca_active || cl.background || ( !cl_teambar.value && !cl_teamtags.value ))
++		return;
++
++	CL_Team_CheckServer();
++
++	const int own = cl.playernum + 1 <= MAX_CLIENTS ? team.players[cl.playernum + 1].team : TEAM_NONE;
++
++	if( cl_teamtags.value && own )
++		SCR_DrawTeamTags( own );
++
++	if( cl_teambar.value )
++		SCR_DrawTeamBar( own );
++}
++
++void CL_FXTeam_Init( void )
++{
++	Cvar_RegisterVariable( &cl_teambar );
++	Cvar_RegisterVariable( &cl_teambar_size );
++	Cvar_RegisterVariable( &cl_teamtags );
++}
+diff --git a/engine/client/cl_main.c b/engine/client/cl_main.c
+index 48a7c27..8cc4495 100644
+--- a/engine/client/cl_main.c
++++ b/engine/client/cl_main.c
+@@ -1885,6 +1885,9 @@ static void CL_InternetServers_f( void )
+ 
+ 	// the key is dead extension, keep for compatibility until we use UDP based master server protocol
+ 	cls.internetservers_wait = NET_MasterQuery( 1, cls.internetservers_nat, cls.internetservers_customfilter );
++
++	// servers added by player are asked directly
++	CL_FXServers_Query();
+ }
+ 
+ static void CL_QueryServer_f( void )
+@@ -2092,6 +2095,7 @@ static void CL_ParseStatusMessage( netadr_t from, sizebuf_t *msg )
+ 	if( maxcl > MAX_CLIENTS || numcl > MAX_CLIENTS || numcl > maxcl || i != PROTOCOL_VERSION )
+ 		return;
+ 
++	CL_FXServers_Reply( from, infostring );
+ 	UI_AddServerToList( from, infostring );
+ }
+ 
+@@ -2234,6 +2238,8 @@ static void CL_ParseGoldSrcStatusMessage( netadr_t from, sizebuf_t *msg, qboolea
+ 
+ 	Info_SetValueForKey( s, "host", host, sizeof( s ));
+ 
++	CL_FXServers_Reply( from, s );
++
+ 	// tell mainui about server
+ 	UI_AddServerToList( from, s );
+ 
+@@ -3749,6 +3755,11 @@ static void CL_InitLocal( void )
+ 	Cvar_RegisterVariable( &hud_fontscale );
+ 	Cvar_RegisterVariable( &hud_fontrender );
+ 	Cvar_RegisterVariable( &hud_scale );
++	Cvar_RegisterVariable( &viewmodel_fov );
++	Cvar_RegisterVariable( &viewmodel_offset_x );
++	Cvar_RegisterVariable( &viewmodel_offset_y );
++	Cvar_RegisterVariable( &viewmodel_offset_z );
++	Cvar_RegisterVariable( &cl_viewfov );
+ 	Cvar_RegisterVariable( &hud_scale_minimal_width );
+ 	Cvar_RegisterVariable( &cl_showevents );
+ 	Cvar_Get( "lastdemo", "", FCVAR_ARCHIVE, "last played demo" );
+@@ -3919,6 +3930,10 @@ void Host_ClientFrame( void )
+ 	// read updates from server
+ 	CL_ReadPackets ();
+ 
++	CL_FXServers_Frame();
++	CL_FXHud_Frame();
++	CL_FXInspect_Frame();
++
+ 	// do prediction again in case we got
+ 	// a new portion updates from server
+ 	CL_RedoPrediction ();
+diff --git a/engine/client/cl_scrn.c b/engine/client/cl_scrn.c
+index 7422042..50f5b37 100644
+--- a/engine/client/cl_scrn.c
++++ b/engine/client/cl_scrn.c
+@@ -32,6 +32,9 @@ CVAR_DEFINE_AUTO( v_dark, "0", 0, "starts level from dark screen" );
+ static CVAR_DEFINE_AUTO( net_speeds, "0", FCVAR_ARCHIVE, "show network packets" );
+ static CVAR_DEFINE_AUTO( cl_showfps, "0", FCVAR_ARCHIVE, "show client fps" );
+ static CVAR_DEFINE_AUTO( cl_showpos, "0", FCVAR_ARCHIVE, "show local player position and velocity" );
++static CVAR_DEFINE_AUTO( cl_showkeys, "0", FCVAR_ARCHIVE, "show pressed movement and action keys" );
++static CVAR_DEFINE_AUTO( cl_showkeys_x, "0.02", FCVAR_ARCHIVE, "pressed keys position, fraction of screen width" );
++static CVAR_DEFINE_AUTO( cl_showkeys_y, "0.4", FCVAR_ARCHIVE, "pressed keys position, fraction of screen height" );
+ static CVAR_DEFINE_AUTO( cl_showents, "0", FCVAR_ARCHIVE | FCVAR_CHEAT, "show entities information (largely undone)" );
+ static CVAR_DEFINE_AUTO( cl_showcmd, "0", 0, "visualize usercmd button presses" );
+ 
+@@ -141,6 +144,54 @@ void SCR_DrawPos( void )
+ 	Con_DrawString( refState.width / 2, 4, msg, color );
+ }
+ 
++/*
++==============
++SCR_DrawKeys
++
++Show keys from the last user command, so it works with touch, gamepad and keyboard
++==============
++*/
++void SCR_DrawKeys( void )
++{
++	if( cls.state != ca_active || !cl_showkeys.value || cl.background )
++		return;
++
++	const usercmd_t *cmd = &cl.cmd;
++	const struct
++	{
++		const char *name;
++		int column, row;
++		qboolean pressed;
++	} keys[] =
++	{
++	{ "W", 1, 0, cmd->forwardmove > 0.1f },
++	{ "A", 0, 1, cmd->sidemove < -0.1f },
++	{ "S", 1, 1, cmd->forwardmove < -0.1f },
++	{ "D", 2, 1, cmd->sidemove > 0.1f },
++	{ "JUMP", 0, 2, FBitSet( cmd->buttons, IN_JUMP ) != 0 },
++	{ "DUCK", 1, 2, FBitSet( cmd->buttons, IN_DUCK ) != 0 },
++	{ "USE", 2, 2, FBitSet( cmd->buttons, IN_USE ) != 0 },
++	{ "M1", 0, 3, FBitSet( cmd->buttons, IN_ATTACK ) != 0 },
++	{ "M2", 1, 3, FBitSet( cmd->buttons, IN_ATTACK2 ) != 0 },
++	{ "R", 2, 3, FBitSet( cmd->buttons, IN_RELOAD ) != 0 },
++	};
++	int cell_width, cell_height;
++	rgba_t pressed, released;
++
++	Con_DrawStringLen( "JUMP  ", &cell_width, &cell_height );
++	MakeRGBA( pressed, 255, 200, 0, 255 );
++	MakeRGBA( released, 110, 110, 110, 255 );
++
++	int x = refState.width * bound( 0.0f, cl_showkeys_x.value, 1.0f );
++	int y = refState.height * bound( 0.0f, cl_showkeys_y.value, 1.0f );
++
++	for( int i = 0; i < ARRAYSIZE( keys ); i++ )
++	{
++		Con_DrawString( x + keys[i].column * cell_width, y + keys[i].row * cell_height,
++			keys[i].name, keys[i].pressed ? pressed : released );
++	}
++}
++
+ /*
+ ==============
+ SCR_DrawEnts
+@@ -929,6 +980,10 @@ void SCR_Init( void )
+ 	Cvar_RegisterVariable( &net_speeds );
+ 	Cvar_RegisterVariable( &cl_showfps );
+ 	Cvar_RegisterVariable( &cl_showpos );
++	Cvar_RegisterVariable( &cl_showkeys );
++	Cvar_RegisterVariable( &cl_showkeys_x );
++	Cvar_RegisterVariable( &cl_showkeys_y );
++	CL_CS2FX_Init();
+ 	Cvar_RegisterVariable( &cl_showcmd );
+ #ifdef _DEBUG
+ 	Cvar_RegisterVariable( &cl_showents );
+diff --git a/engine/client/cl_view.c b/engine/client/cl_view.c
+index b428096..f686a64 100644
+--- a/engine/client/cl_view.c
++++ b/engine/client/cl_view.c
+@@ -22,6 +22,12 @@ GNU General Public License for more details.
+ #include "input.h" // touch
+ #include "platform/platform.h" // GL_UpdateSwapInterval
+ 
++CVAR_DEFINE_AUTO( viewmodel_fov, "0", FCVAR_ARCHIVE, "viewmodel field of view, 90 or 0 is normal, bigger value makes it smaller (GL only)" );
++CVAR_DEFINE_AUTO( viewmodel_offset_x, "0", FCVAR_ARCHIVE, "move viewmodel right (positive) or left (negative)" );
++CVAR_DEFINE_AUTO( viewmodel_offset_y, "0", FCVAR_ARCHIVE, "move viewmodel forward (positive) or back (negative)" );
++CVAR_DEFINE_AUTO( cl_viewfov, "90", FCVAR_ARCHIVE, "field of view while not zoomed, 70 - 100, 90 is normal" );
++CVAR_DEFINE_AUTO( viewmodel_offset_z, "0", FCVAR_ARCHIVE, "move viewmodel up (positive) or down (negative)" );
++
+ /*
+ ===============
+ V_CalcViewRect
+@@ -306,6 +312,10 @@ static void V_GetRefParams( ref_params_t *fd, ref_viewpass_t *rvp )
+ 	// calc FOV
+ 	rvp->fov_x = bound( 10.0f, cl.local.scr_fov, 150.0f ); // this is a final fov value
+ 
++	// own FOV only replaces the normal one, scopes keep their zoom
++	if( cl_viewfov.value && rvp->fov_x >= 89.0f && rvp->fov_x <= 91.0f )
++		rvp->fov_x = bound( 70.0f, cl_viewfov.value, 100.0f );
++
+ 	// first we need to compute FOV and other things that needs for frustum properly work
+ 	rvp->fov_y = V_CalcFov( &rvp->fov_x, clgame.viewport[2], clgame.viewport[3] );
+ 
+@@ -380,6 +390,31 @@ static void V_ApplyRefUnderwater( ref_viewpass_t *rvp )
+ 
+ }
+ 
++/*
++==================
++V_OffsetViewModel
++
++shift the viewmodel relative to the camera. The caller must restore the origin,
++because client library is not obliged to recalculate it every frame
++==================
++*/
++static void V_OffsetViewModel( const vec3_t viewangles )
++{
++	cl_entity_t *view = &clgame.viewent;
++	vec3_t forward, right, up, offset;
++	float x = bound( -20.0f, viewmodel_offset_x.value, 20.0f );
++	float y = bound( -20.0f, viewmodel_offset_y.value, 20.0f );
++	float z = bound( -20.0f, viewmodel_offset_z.value, 20.0f );
++
++	AngleVectors( viewangles, forward, right, up );
++	VectorScale( right, x, offset );
++	VectorMA( offset, y, forward, offset );
++	VectorMA( offset, z, up, offset );
++
++	VectorAdd( view->origin, offset, view->origin );
++	VectorAdd( view->curstate.origin, offset, view->curstate.origin );
++}
++
+ /*
+ ==================
+ V_RenderView
+@@ -422,7 +457,23 @@ void V_RenderView( void )
+ 			ref.dllFuncs.R_ClearScreen();
+ 		}
+ 
++		vec3_t viewmodel_origin, viewmodel_curorigin;
++
++		VectorCopy( clgame.viewent.origin, viewmodel_origin );
++		VectorCopy( clgame.viewent.curstate.origin, viewmodel_curorigin );
++		V_OffsetViewModel( rvp.viewangles );
++
++		model_t *viewmodel = clgame.viewent.model;
++
++		if( CL_FX_PracticeCamera( &rvp ))
++			clgame.viewent.model = NULL; // no weapon while watching a grenade
++
+ 		GL_RenderFrame( &rvp );
++
++		clgame.viewent.model = viewmodel;
++
++		VectorCopy( viewmodel_origin, clgame.viewent.origin );
++		VectorCopy( viewmodel_curorigin, clgame.viewent.curstate.origin );
+ 		S_UpdateFrame( &rvp );
+ 		viewnum++;
+ 
+@@ -558,6 +609,16 @@ void V_PostRender( void )
+ 		SCR_RSpeeds();
+ 		SCR_NetSpeeds();
+ 		SCR_DrawPos();
++		SCR_DrawKeys();
++		SCR_DrawKillFade();
++		SCR_DrawKillBanner();
++		SCR_DrawRecoilDot();
++		SCR_DrawPractice();
++		SCR_DrawTeamInfo();
++		SCR_DrawTeamWarning();
++		SCR_DrawCircleCross();
++		SCR_DrawRankSummary();
++		SCR_DrawFXMenu();
+ 		SCR_DrawEnts();
+ 		SCR_DrawNetGraph();
+ 		SCR_DrawUserCmd();
+@@ -573,6 +634,7 @@ void V_PostRender( void )
+ 		Con_DrawConsole();
+ 		Con_DrawDebug(); // must be last
+ 		Touch_Draw();
++		SCR_DrawBuyMenu(); // above touch buttons
+ 		OSK_Draw();
+ 		Platform_DrawCursor();
+ 
+diff --git a/engine/client/client.h b/engine/client/client.h
+index ecb69a1..9d50282 100644
+--- a/engine/client/client.h
++++ b/engine/client/client.h
+@@ -716,6 +716,11 @@ extern convar_t	cl_clockreset;
+ extern convar_t	hud_fontscale;
+ extern convar_t hud_fontrender;
+ extern convar_t	hud_scale;
++extern convar_t	viewmodel_fov;
++extern convar_t	viewmodel_offset_x;
++extern convar_t	viewmodel_offset_y;
++extern convar_t	viewmodel_offset_z;
++extern convar_t	cl_viewfov;
+ extern convar_t hud_scale_minimal_width;
+ extern convar_t	r_showtextures;
+ extern convar_t	r_showtextures_zoom;
+@@ -980,6 +985,85 @@ void SCR_NetSpeeds( void );
+ void SCR_RSpeeds( void );
+ void SCR_DrawFPS( int height );
+ void SCR_DrawPos( void );
++void SCR_DrawKeys( void );
++
++//
++// cl_cs2fx.c
++//
++void CL_CS2FX_Init( void );
++void CL_Tracers_BeginEvent( int entindex );
++void CL_Tracers_EndEvent( void );
++void CL_Tracers_Trace( const float *start, const float *end, const float *hit );
++void CL_KillBanner_UserMessage( const char *name, const byte *buf, int size );
++void SCR_DrawKillBanner( void );
++void SCR_DrawKillFade( void );
++void SCR_DrawRecoilDot( void );
++
++//
++// cl_fxpractice.c
++//
++void CL_FXPractice_Init( void );
++void SCR_DrawPractice( void );
++qboolean CL_FX_PracticeCamera( ref_viewpass_t *rvp );
++
++//
++// cl_fxmenu.c
++//
++void CL_FXMenu_Init( void );
++void SCR_DrawFXMenu( void );
++
++//
++// cl_fxteam.c
++//
++void CL_FXTeam_Init( void );
++void CL_TeamBar_UserMessage( const char *name, const byte *buf, int size );
++void SCR_DrawTeamInfo( void );
++int CL_Team_Side( int index );
++
++//
++// cl_fxrank.c
++//
++void CL_FXRank_Init( void );
++void CL_Rank_UserMessage( const char *name, const byte *buf, int size );
++void SCR_DrawRankSummary( void );
++
++//
++// cl_fxbuy.c
++//
++void CL_FXBuy_Init( void );
++void CL_Buy_UserMessage( const char *name, const byte *buf, int size );
++qboolean CL_Buy_Press( float px, float py );
++void SCR_DrawBuyMenu( void );
++
++//
++// cl_fxperf.c
++//
++void CL_FXPerf_Init( void );
++
++//
++// cl_fxcross.c
++//
++void CL_FXCross_Init( void );
++
++//
++// cl_fxhud.c
++//
++void CL_FXHud_Init( void );
++
++//
++// cl_fxservers.c
++//
++void CL_FXServers_Init( void );
++void CL_FXServers_Query( void );
++void CL_FXServers_Reply( netadr_t from, const char *info );
++void CL_FXServers_Frame( void );
++float CL_FXHud_Alpha( void );
++int CL_FXHud_Bold( void );
++void CL_FXHud_Frame( void );
++void CL_FXInspect_Init( void );
++void CL_FXInspect_Frame( void );
++void SCR_DrawTeamWarning( void );
++void SCR_DrawCircleCross( void );
+ void SCR_DrawEnts( void );
+ void SCR_DrawUserCmd( void );
+ 
+diff --git a/engine/client/dll_int/cl_game.c b/engine/client/dll_int/cl_game.c
+index 495245d..71cef66 100644
+--- a/engine/client/dll_int/cl_game.c
++++ b/engine/client/dll_int/cl_game.c
+@@ -1522,8 +1522,41 @@ static void GAME_EXPORT pfnSPR_DrawAdditive( int frame, int x, int y, const wrec
+ 	pglBlendFunc( GL_ONE, GL_ONE );
+ #endif
+ 
++	// additive sprites are HUD icons and digits, brightness acts as opacity
++	float alpha = CL_FXHud_Alpha();
++	byte original[3];
++	int brightest = 1;
++
++	for( int i = 0; i < 3; i++ )
++		brightest = Q_max( brightest, clgame.ds.spriteColor[i] );
++
++	// stop at full brightness so the color doesn't shift
++	if( alpha > 1.0f )
++		alpha = Q_min( alpha, 255.0f / brightest );
++
++	for( int i = 0; i < 3; i++ )
++	{
++		original[i] = clgame.ds.spriteColor[i];
++		clgame.ds.spriteColor[i] = Q_min( original[i] * alpha, 255.0f );
++	}
++
+ 	SPR_DrawGeneric( frame, x, y, -1, -1, prc );
+ 
++	// shifted copies make strokes thicker
++	const int bold = CL_FXHud_Bold();
++
++	if( bold >= 1 )
++		SPR_DrawGeneric( frame, x + 1, y, -1, -1, prc );
++
++	if( bold >= 2 )
++	{
++		SPR_DrawGeneric( frame, x, y + 1, -1, -1, prc );
++		SPR_DrawGeneric( frame, x + 1, y + 1, -1, -1, prc );
++	}
++
++	for( int i = 0; i < 3; i++ )
++		clgame.ds.spriteColor[i] = original[i];
++
+ #if 1 // REFTODO
+ 	ref.dllFuncs.GL_SetRenderMode( kRenderNormal );
+ #else
+@@ -1635,7 +1668,7 @@ static void GAME_EXPORT CL_FillRGBA( int x, int y, int w, int h, int r, int g, i
+ 	r = bound( 0, r, 255 );
+ 	g = bound( 0, g, 255 );
+ 	b = bound( 0, b, 255 );
+-	a = bound( 0, a, 255 );
++	a = bound( 0, a * CL_FXHud_Alpha(), 255 );
+ 
+ 	SPR_AdjustSize( &x_, &y_, &w_, &h_ );
+ 
+@@ -2563,6 +2596,7 @@ static void GAME_EXPORT CL_PlayerTrace( float *start, float *end, int traceFlags
+ {
+ 	if( !tr ) return;
+ 	*tr = PM_PlayerTraceExt( clgame.pmove, start, end, traceFlags, clgame.pmove->numphysent, clgame.pmove->physents, ignore_pe, NULL );
++	CL_Tracers_Trace( start, end, tr->endpos );
+ }
+ 
+ /*
+@@ -3894,6 +3928,14 @@ static cl_enginefunc_t gEngfuncs =
+ 	pfnFilteredClientCmd
+ };
+ 
++static qboolean cl_own_centerview;
++
++// mobile client libraries don't have this command
++static void CL_ForceCenterView_f( void )
++{
++	cl.viewangles[PITCH] = 0.0f;
++}
++
+ void CL_UnloadProgs( void )
+ {
+ 	if( !clgame.hInstance ) return;
+@@ -3920,6 +3962,12 @@ void CL_UnloadProgs( void )
+ 	Cvar_Unlink( FCVAR_CLIENTDLL );
+ 	Cmd_Unlink( CMD_CLIENTDLL );
+ 
++	if( cl_own_centerview )
++	{
++		Cmd_RemoveCommand( "force_centerview" );
++		cl_own_centerview = false;
++	}
++
+ 	COM_FreeLibrary( clgame.hInstance );
+ 	Mem_FreePool( &cls.mempool );
+ 	Mem_FreePool( &clgame.mempool );
+@@ -4171,6 +4219,12 @@ qboolean CL_LoadProgs( const char *name )
+ 	// initialize game
+ 	clgame.dllFuncs.pfnInit();
+ 
++	if( !Cmd_Exists( "force_centerview" ))
++	{
++		Cmd_AddCommand( "force_centerview", CL_ForceCenterView_f, "reset view pitch" );
++		cl_own_centerview = true;
++	}
++
+ 	CL_InitStudioAPI();
+ 	S_InitSoundAPI();
+ 
+diff --git a/engine/client/input/in_touch.c b/engine/client/input/in_touch.c
+index ad53218..e617654 100644
+--- a/engine/client/input/in_touch.c
++++ b/engine/client/input/in_touch.c
+@@ -2227,6 +2227,9 @@ static int Touch_ControlsEvent( touchEventType type, int fingerID, float x, floa
+ 
+ 	if( touch.state == state_edit && Touch_ButtonEdit( type, fingerID, x, y ))
+ 		return true;
++	// buy menu covers other buttons
++	if( type == event_down && touch.state != state_edit && CL_Buy_Press( TO_SCRN_X( x ), TO_SCRN_Y( y )))
++		return true;
+ 	if( Touch_ButtonPress( &touch.list_user, type, fingerID, x, y ))
+ 		return true;
+ 	if( type == event_motion )
+diff --git a/engine/client/parse/cl_parse.c b/engine/client/parse/cl_parse.c
+index 61de1f4..b0bff58 100644
+--- a/engine/client/parse/cl_parse.c
++++ b/engine/client/parse/cl_parse.c
+@@ -2285,6 +2285,11 @@ void CL_ParseUserMessage( sizebuf_t *msg, int svc_num, connprotocol_t proto )
+ 			clgame.msg[i].name, iSize, clgame.msg[i].number );
+ 	}
+ 
++	CL_KillBanner_UserMessage( clgame.msg[i].name, pbuf, iSize );
++	CL_TeamBar_UserMessage( clgame.msg[i].name, pbuf, iSize );
++	CL_Rank_UserMessage( clgame.msg[i].name, pbuf, iSize );
++	CL_Buy_UserMessage( clgame.msg[i].name, pbuf, iSize );
++
+ 	if( clgame.msg[i].func )
+ 	{
+ 		clgame.msg[i].func( clgame.msg[i].name, iSize, pbuf );
+diff --git a/engine/common/common.h b/engine/common/common.h
+index 965ccc3..d529ff5 100644
+--- a/engine/common/common.h
++++ b/engine/common/common.h
+@@ -635,6 +635,27 @@ void SV_ShutdownFilter( void );
+ void Host_ServerFrame( void );
+ qboolean SV_Active( void );
+ 
++// grenade of the listen server host, written by server and drawn by client
++#define PRACTICE_TRAIL_POINTS 512
++typedef struct
++{
++	qboolean following;
++	vec3_t   follow_pos;
++	int      num_points;
++	vec3_t   points[PRACTICE_TRAIL_POINTS];
++	double   trail_until;
++} practice_trail_t;
++extern practice_trail_t g_practice_trail;
++void CL_FX_Damage( int damage, qboolean killed );
++void SV_Practice_PlayerStatus( int index, int *health, const char **weaponmodel );
++int CL_Team_Side( int index );
++qboolean SV_Practice_IsBot( int index );
++int SV_Practice_TakeDamage( int index );
++void SV_Practice_Tell( int index, const char *text );
++void SV_Practice_OpenVote( qboolean open );
++double CL_FPSAutoLimit( void );
++int SV_Practice_Vote( int index );
++
+ /*
+ ==============================================================
+ 
+diff --git a/engine/common/host.c b/engine/common/host.c
+index dc333c1..af2d189 100644
+--- a/engine/common/host.c
++++ b/engine/common/host.c
+@@ -534,6 +534,12 @@ static double Host_CalcFPS( void )
+ 
+ 			fps = bound( MIN_FPS, fps, max_fps );
+ 		}
++
++		// high ping online can't keep up with high FPS
++		const double limit = SV_Active() ? 0.0 : CL_FPSAutoLimit();
++
++		if( limit > 0.0 )
++			fps = Q_min( fps, limit );
+ 	}
+ #endif
+ 
+diff --git a/engine/platform/android/android.c b/engine/platform/android/android.c
+index 3ce0b70..1e4cc68 100644
+--- a/engine/platform/android/android.c
++++ b/engine/platform/android/android.c
+@@ -35,6 +35,8 @@ struct jnimethods_s
+ 	jmethodID getAndroidID;
+ 	jmethodID saveAndroidID;
+ 	jmethodID getWindowInsets;
++	jmethodID setRenderResolution;
++	jmethodID getRenderResolution;
+ } jni;
+ 
+ void Android_Init( void )
+@@ -49,6 +51,8 @@ void Android_Init( void )
+ 	jni.getAndroidID = (*jni.env)->GetMethodID( jni.env, jni.actcls, "getAndroidID", "()Ljava/lang/String;" );
+ 	jni.saveAndroidID = (*jni.env)->GetMethodID( jni.env, jni.actcls, "saveAndroidID", "(Ljava/lang/String;)V" );
+ 	jni.getWindowInsets = (*jni.env)->GetMethodID( jni.env, jni.actcls, "getWindowInsets", "()[F" );
++	jni.setRenderResolution = (*jni.env)->GetMethodID( jni.env, jni.actcls, "setRenderResolution", "(II)Z" );
++	jni.getRenderResolution = (*jni.env)->GetMethodID( jni.env, jni.actcls, "getRenderResolution", "()[I" );
+ #endif // !XASH_SDL
+ }
+ 
+@@ -145,3 +149,39 @@ void Android_GetWindowInsets( float insets[4] )
+ 	(*jni.env)->GetFloatArrayRegion( jni.env, result, 0, 4, insets );
+ 	(*jni.env)->DeleteLocalRef( jni.env, result );
+ }
++
++/*
++========================
++Android_SetRenderResolution
++
++resize the surface buffer, the system compositor scales it to the screen.
++zero or native size restores the native resolution
++========================
++*/
++qboolean Android_SetRenderResolution( int width, int height )
++{
++	return (*jni.env)->CallBooleanMethod( jni.env, jni.activity, jni.setRenderResolution, width, height );
++}
++
++/*
++========================
++Android_GetRenderResolution
++
++returns false if running at native resolution
++========================
++*/
++qboolean Android_GetRenderResolution( int *width, int *height )
++{
++	jintArray result = (*jni.env)->CallObjectMethod( jni.env, jni.activity, jni.getRenderResolution );
++	jint size[2];
++
++	if( !result )
++		return false;
++
++	(*jni.env)->GetIntArrayRegion( jni.env, result, 0, 2, size );
++	(*jni.env)->DeleteLocalRef( jni.env, result );
++	*width = size[0];
++	*height = size[1];
++
++	return true;
++}
+diff --git a/engine/platform/platform.h b/engine/platform/platform.h
+index 204418f..cce0ff0 100644
+--- a/engine/platform/platform.h
++++ b/engine/platform/platform.h
+@@ -105,6 +105,8 @@ void Android_SaveID( const char *id );
+ void Android_Init( void );
+ void *Android_GetNativeObject( const char *name );
+ void Android_GetWindowInsets( float insets[4] );
++qboolean Android_SetRenderResolution( int width, int height );
++qboolean Android_GetRenderResolution( int *width, int *height );
+ void Android_Shutdown( void );
+ #endif
+ 
+diff --git a/engine/platform/sdl2/host_sdl2.c b/engine/platform/sdl2/host_sdl2.c
+index 1b7054d..19f402e 100644
+--- a/engine/platform/sdl2/host_sdl2.c
++++ b/engine/platform/sdl2/host_sdl2.c
+@@ -399,6 +399,16 @@ static void SDLash_EventHandler( SDL_Event *event )
+ 				Cvar_DirectSet( &vid_maximized, "0" );
+ 			break;
+ 		case SDL_WINDOWEVENT_MINIMIZED:
++#if XASH_ANDROID
++			// background apps are often killed without a clean shutdown,
++			// save settings now or they will be reset on the next start
++			if( host.status == HOST_FRAME )
++			{
++				Host_WriteOpenGLConfig();
++				Host_WriteVideoConfig();
++				Host_WriteConfig();
++			}
++#endif
+ 			host.status = HOST_SLEEP;
+ 			Cvar_DirectSet( &vid_maximized, "0" );
+ 			VID_RestoreScreenResolution( (window_mode_t)vid_fullscreen.value );
+diff --git a/engine/platform/sdl2/vid_sdl2.c b/engine/platform/sdl2/vid_sdl2.c
+index bae3b22..f7e6a94 100644
+--- a/engine/platform/sdl2/vid_sdl2.c
++++ b/engine/platform/sdl2/vid_sdl2.c
+@@ -264,7 +264,15 @@ static void R_InitVideoModes( void )
+ 	if( !modes )
+ 		return;
+ 
+-	vidmodes = Mem_Malloc( host.mempool, modes * sizeof( vidmode_t ) );
++#if XASH_ANDROID
++	// SDL only reports the native mode, offer scaled down ones with the same aspect
++	static const float scales[] = { 0.75f, 2.0f / 3.0f, 0.5f };
++	const int extra_modes = ARRAYSIZE( scales );
++#else
++	const int extra_modes = 0;
++#endif // XASH_ANDROID
++
++	vidmodes = Mem_Malloc( host.mempool, ( modes + extra_modes ) * sizeof( vidmode_t ) );
+ 
+ 	char buf[MAX_VA_STRING];
+ 
+@@ -299,6 +307,27 @@ static void R_InitVideoModes( void )
+ 		num_vidmodes++;
+ 	}
+ 
++#if XASH_ANDROID
++	SDL_DisplayMode native;
++
++	if( SDL_GetDesktopDisplayMode( display_index, &native ) < 0 )
++		return;
++
++	for( int i = 0; i < extra_modes; i++ )
++	{
++		const int w = (int)( native.w * scales[i] ) & ~1;
++		const int h = (int)( native.h * scales[i] ) & ~1;
++
++		if( w < VID_MIN_WIDTH || h < VID_MIN_HEIGHT || w < h )
++			continue;
++
++		vidmodes[num_vidmodes].width = w;
++		vidmodes[num_vidmodes].height = h;
++		Q_snprintf( buf, sizeof( buf ), "%ix%i", w, h );
++		vidmodes[num_vidmodes].desc = copystring( buf );
++		num_vidmodes++;
++	}
++#endif // XASH_ANDROID
+ }
+ 
+ static void R_FreeVideoModes( void )
+@@ -407,6 +436,15 @@ void VID_SaveWindowSize( int width, int height )
+ 	int render_w = width, render_h = height;
+ 
+ 	VID_GetWindowSizeInPixels( host.hWnd, sw.renderer, &render_w, &render_h );
++#if XASH_ANDROID
++	// the surface is resized asynchronously and SDL may still report the old or
++	// the display size, so trust the requested one
++	if( Android_GetRenderResolution( &width, &height ))
++	{
++		render_w = width;
++		render_h = height;
++	}
++#endif // XASH_ANDROID
+ #if XASH_SAILFISH
+ 	Sailfish_KeepWindowSize( &width, &height, &render_w, &render_h );
+ #endif
+@@ -1005,6 +1043,18 @@ rserr_t R_ChangeDisplaySettings( int width, int height, window_mode_t window_mod
+ 	if( err != rserr_ok )
+ 		return err;
+ 
++#if XASH_ANDROID
++	{
++		int w, h;
++
++		if( !Android_SetRenderResolution( width, height ))
++			Con_Printf( S_ERROR "%s: unsupported resolution %dx%d (portrait or too small)\n", __func__, width, height );
++
++		SDL_GetWindowSize( host.hWnd, &w, &h );
++		VID_SaveWindowSize( w, h );
++	}
++#endif // XASH_ANDROID
++
+ 	SDL_DisplayMode display_mode;
+ 	SDL_GetWindowDisplayMode( host.hWnd, &display_mode );
+ 	refState.desktopBitsPixel = SDL_BITSPERPIXEL( display_mode.format );
+diff --git a/engine/server/server.h b/engine/server/server.h
+index d61e51b..d6729e4 100644
+--- a/engine/server/server.h
++++ b/engine/server/server.h
+@@ -467,6 +467,9 @@ extern convar_t		sv_allow_testpacket;
+ extern convar_t		sv_expose_player_list;
+ extern convar_t		sv_query_rate_limit;
+ extern convar_t sv_connect_max_per_ip;
++extern convar_t sv_bot_strafe;
++extern convar_t sv_bot_strafe_time;
++extern convar_t sv_bot_follow_distance;
+ 
+ //===========================================================
+ //
+@@ -742,4 +745,14 @@ static inline qboolean SV_CheckGroupTrace( const edict_t *e1, const edict_t *e2
+ 	return true;
+ }
+ 
++//
++// sv_practice.c
++//
++void SV_Practice_Init( void );
++void SV_Practice_Frame( void );
++void SV_Practice_ClientCommand( const sv_client_t *cl );
++void SV_Practice_PreCmd( const sv_client_t *cl );
++void SV_Practice_PostCmd( const sv_client_t *cl );
++qboolean SV_Practice_BotPinned( const sv_client_t *cl );
++
+ #endif//SERVER_H
+diff --git a/engine/server/sv_client.c b/engine/server/sv_client.c
+index c95ce9a..ef3eae9 100644
+--- a/engine/server/sv_client.c
++++ b/engine/server/sv_client.c
+@@ -3200,6 +3200,8 @@ static void SV_ExecuteClientCommand( sv_client_t *cl, const char *s )
+ 				return;
+ 		}
+ 
++		SV_Practice_ClientCommand( cl ); // map vote
++
+ 		// custom client commands
+ 		svgame.dllFuncs.pfnClientCommand( cl->edict );
+ 
+diff --git a/engine/server/sv_game.c b/engine/server/sv_game.c
+index 37e79df..d548d48 100644
+--- a/engine/server/sv_game.c
++++ b/engine/server/sv_game.c
+@@ -3793,6 +3793,139 @@ static void GAME_EXPORT pfnSetClientMaxspeed( const edict_t *pEdict, float fNewM
+ 	((edict_t *)pEdict)->v.maxspeed = fNewMaxspeed;
+ }
+ 
++/*
++=============
++SV_BotPractice
++
++Aim training, living bots stop shooting and face the player.
++1: they only move left and right
++2: they take a knife, follow the player and move randomly
++=============
++*/
++static void SV_BotPractice( const sv_client_t *cl, usercmd_t *cmd )
++{
++	static struct
++	{
++		double next_switch;
++		double next_knife;
++		double stuck_since;
++		float  side;
++		float  forward;
++	} state[MAX_CLIENTS];
++	edict_t *bot = cl->edict;
++	const int index = cl - svs.clients;
++	const int mode = sv_bot_strafe.value;
++
++	if( index < 0 || index >= MAX_CLIENTS )
++		return;
++
++	const qboolean pinned = SV_Practice_BotPinned( cl );
++
++	if( mode <= 0 && !pinned )
++		return;
++
++	// dead bots and spectators still need their buttons to get back into the game
++	if( bot->v.deadflag != DEAD_NO || bot->v.health <= 0.0f || bot->v.movetype != MOVETYPE_WALK )
++		return;
++
++	const float period = bound( 0.1f, sv_bot_strafe_time.value, 5.0f );
++
++	// sv.time restarts on every map
++	if( state[index].next_switch - sv.time > 10.0 || state[index].next_knife - sv.time > 10.0 || state[index].stuck_since > sv.time )
++		memset( &state[index], 0, sizeof( state[index] ));
++
++	if( sv.time >= state[index].next_switch )
++	{
++		if( mode == 1 )
++		{
++			state[index].side = state[index].side > 0.0f ? -1.0f : 1.0f;
++		}
++		else
++		{
++			state[index].side = COM_RandomLong( -1, 1 );
++			state[index].forward = COM_RandomLong( -1, 1 );
++		}
++
++		state[index].next_switch = sv.time + period * COM_RandomFloat( 0.5f, 1.5f );
++	}
++
++	// face the first human player, so strafing is sideways for him
++	float distance = -1.0f;
++
++	for( int i = 0; i < svs.maxclients; i++ )
++	{
++		const sv_client_t *other = &svs.clients[i];
++
++		if( other->state != cs_spawned || !other->edict || FBitSet( other->flags, FCL_FAKECLIENT ))
++			continue;
++
++		float dx = other->edict->v.origin[0] - bot->v.origin[0];
++		float dy = other->edict->v.origin[1] - bot->v.origin[1];
++
++		cmd->viewangles[PITCH] = 0.0f;
++		cmd->viewangles[YAW] = RAD2DEG( atan2( dy, dx ));
++		cmd->viewangles[ROLL] = 0.0f;
++		distance = sqrt( dx * dx + dy * dy );
++		break;
++	}
++
++	cmd->upmove = 0.0f;
++	cmd->impulse = 0;
++	cmd->buttons = 0;
++
++	if( pinned )
++	{
++		cmd->forwardmove = 0.0f;
++		cmd->sidemove = 0.0f;
++	}
++	else if( mode == 1 )
++	{
++		cmd->forwardmove = 0.0f;
++		cmd->sidemove = 250.0f * state[index].side;
++	}
++	else
++	{
++		const float keep = bound( 50.0f, sv_bot_follow_distance.value, 1000.0f );
++
++		cmd->forwardmove = 250.0f * state[index].forward;
++		cmd->sidemove = 250.0f * state[index].side;
++
++		if( distance > keep * 1.5f )
++		{
++			cmd->forwardmove = 250.0f; // catch up, weaving a bit
++			cmd->sidemove *= 0.5f;
++		}
++		else if( distance >= 0.0f && distance < keep * 0.5f )
++			cmd->forwardmove = -250.0f;
++
++		// there is no path finding, try to jump over obstacles
++		const float speed = sqrt( bot->v.velocity[0] * bot->v.velocity[0] + bot->v.velocity[1] * bot->v.velocity[1] );
++
++		if( speed > 30.0f || ( !cmd->forwardmove && !cmd->sidemove ) || !state[index].stuck_since )
++		{
++			state[index].stuck_since = sv.time;
++		}
++		else if( sv.time - state[index].stuck_since > 0.4 && FBitSet( bot->v.flags, FL_ONGROUND ))
++		{
++			SetBits( cmd->buttons, IN_JUMP );
++			state[index].stuck_since = sv.time;
++		}
++
++		// same as typing weapon_knife
++		if( sv.time >= state[index].next_knife && !Q_strstr( SV_GetString( bot->v.weaponmodel ), "knife" ))
++		{
++			state[index].next_knife = sv.time + 1.0;
++			Cmd_TokenizeString( "weapon_knife" );
++			svgame.dllFuncs.pfnClientCommand( bot );
++		}
++	}
++
++	if( cmd->sidemove > 0.0f ) SetBits( cmd->buttons, IN_MOVERIGHT );
++	if( cmd->sidemove < 0.0f ) SetBits( cmd->buttons, IN_MOVELEFT );
++	if( cmd->forwardmove > 0.0f ) SetBits( cmd->buttons, IN_FORWARD );
++	if( cmd->forwardmove < 0.0f ) SetBits( cmd->buttons, IN_BACK );
++}
++
+ /*
+ =============
+ pfnRunPlayerMove
+@@ -3828,6 +3961,7 @@ static void GAME_EXPORT pfnRunPlayerMove( edict_t *pClient, const float *viewang
+ 
+ 	seed = COM_RandomLong( 0, 0x7fffffff ); // full range
+ 
++	SV_BotPractice( cl, &cmd );
+ 	SV_RunCmd( cl, &cmd, seed );
+ 
+ 	cl->lastcmd = cmd;
+diff --git a/engine/server/sv_main.c b/engine/server/sv_main.c
+index 985e438..522cd62 100644
+--- a/engine/server/sv_main.c
++++ b/engine/server/sv_main.c
+@@ -156,6 +156,9 @@ CVAR_DEFINE_AUTO( sv_allow_testpacket, "1", FCVAR_ARCHIVE, "allow generating and
+ CVAR_DEFINE_AUTO( sv_expose_player_list, "1", FCVAR_ARCHIVE, "expose player list through packets that don't require connection" );
+ CVAR_DEFINE_AUTO( sv_query_rate_limit, "1", FCVAR_ARCHIVE, "max info, ping, players and rules query replies per second per address bucket, 0 to disable" );
+ CVAR_DEFINE_AUTO( sv_connect_max_per_ip, "3", FCVAR_ARCHIVE, "max clients from the same IP address that are still connecting, 0 to disable" );
++CVAR_DEFINE_AUTO( sv_bot_strafe, "0", 0, "aim training, no shooting: 1 - bots strafe left and right, 2 - bots follow you with a knife" );
++CVAR_DEFINE_AUTO( sv_bot_follow_distance, "150", 0, "distance kept by following training bots" );
++CVAR_DEFINE_AUTO( sv_bot_strafe_time, "0.7", 0, "average seconds before a training bot changes direction" );
+ 
+ //============================================================================
+ /*
+@@ -711,6 +714,8 @@ void Host_ServerFrame( void )
+ 	// let everything in the world think and move
+ 	if( !SV_RunGameFrame ()) return;
+ 
++	SV_Practice_Frame();
++
+ 	// send messages back to the clients that had packets read this frame
+ 	SV_SendClientMessages ();
+ 
+@@ -1004,6 +1009,10 @@ void SV_Init( void )
+ 	Cvar_RegisterVariable( &sv_expose_player_list );
+ 	Cvar_RegisterVariable( &sv_query_rate_limit );
+ 	Cvar_RegisterVariable( &sv_connect_max_per_ip );
++	Cvar_RegisterVariable( &sv_bot_strafe );
++	Cvar_RegisterVariable( &sv_bot_strafe_time );
++	Cvar_RegisterVariable( &sv_bot_follow_distance );
++	SV_Practice_Init();
+ 
+ 	// when we in developer-mode automatically turn cheats on
+ 	if( host_developer.value ) Cvar_SetValue( "sv_cheats", 1.0f );
+diff --git a/engine/server/sv_pmove.c b/engine/server/sv_pmove.c
+index f146b9f..82869fc 100644
+--- a/engine/server/sv_pmove.c
++++ b/engine/server/sv_pmove.c
+@@ -939,6 +939,7 @@ void SV_RunCmd( sv_client_t *cl, usercmd_t *ucmd, int random_seed )
+ 	if( !FBitSet( cl->flags, FCL_FAKECLIENT ))
+ 		SV_SetupMoveInterpolant( cl );
+ 
++	SV_Practice_PreCmd( cl );
+ 	svgame.dllFuncs.pfnCmdStart( cl->edict, ucmd, random_seed );
+ 
+ 	frametime = ((double)ucmd->msec / 1000.0 );
+@@ -1011,6 +1012,7 @@ void SV_RunCmd( sv_client_t *cl, usercmd_t *ucmd, int random_seed )
+ 	// run post-think
+ 	svgame.dllFuncs.pfnPlayerPostThink( clent );
+ 	svgame.dllFuncs.pfnCmdEnd( clent );
++	SV_Practice_PostCmd( cl );
+ 
+ 	if( !FBitSet( cl->flags, FCL_FAKECLIENT ))
+ 	{
+diff --git a/engine/server/sv_practice.c b/engine/server/sv_practice.c
+new file mode 100644
+index 0000000..82888f3
+--- /dev/null
++++ b/engine/server/sv_practice.c
+@@ -0,0 +1,819 @@
++/*
++sv_practice.c - offline practice tools for the host of a listen server
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++*/
++
++#include "common.h"
++#include "server.h"
++
++// Counter-Strike weapon numbers, used as bits of pev->weapons
++#define CS_HEGRENADE    4
++#define CS_SMOKEGRENADE 9
++#define CS_FLASHBANG    25
++#define ITEM_NORESPAWN  BIT( 30 )
++
++practice_trail_t g_practice_trail;
++
++static CVAR_DEFINE_AUTO( sv_practice_nades, "0", 0, "practice: always have all grenades" );
++static CVAR_DEFINE_AUTO( sv_practice_nade_trail, "0", 0, "practice: show the path of your thrown grenade" );
++static CVAR_DEFINE_AUTO( sv_practice_nade_follow, "0", 0, "practice: camera follows your thrown grenade" );
++
++static struct
++{
++	int    spawncount;      // to forget everything on a new map
++	double next_give;
++
++	// smoke grenades stay on the map, remember which ones were already seen
++	struct
++	{
++		int num;
++		int serial;
++	} seen[32];
++	int    next_seen;
++	int    grenade;         // edict number of tracked grenade
++	int    serial;
++	double next_point;
++	double still_since;
++
++	int    health[MAX_CLIENTS]; // before the command of a player
++	int    damage[MAX_CLIENTS]; // done by every player, for ranked mode
++	int    vote[MAX_CLIENTS];   // for the next map
++	qboolean voting;
++
++	struct
++	{
++		qboolean active;
++		vec3_t   origin;
++	} pin[MAX_CLIENTS];
++	int next_pin;
++
++	struct
++	{
++		int      slot;    // client number of the target plus one, 0 - not training
++		qboolean shown;
++		double   next;    // when it appears, or when it counts as a miss
++		double   since;   // when it appeared
++		int      rounds, done, hits;
++		int      total, best; // milliseconds
++	} reflex;
++} practice;
++
++static sv_client_t *SV_Practice_Host( void )
++{
++	if( !SV_Active() || Host_IsDedicated() || sv.background )
++		return NULL;
++
++	sv_client_t *cl = &svs.clients[0];
++
++	if( cl->state != cs_spawned || FBitSet( cl->flags, FCL_FAKECLIENT ) || !cl->edict )
++		return NULL;
++
++	if( !NET_IsLocalAddress( cl->netchan.remote_address ))
++		return NULL;
++
++	return cl;
++}
++
++static qboolean SV_Practice_Alive( const edict_t *e )
++{
++	return e->v.deadflag == DEAD_NO && e->v.health > 0.0f && e->v.movetype != MOVETYPE_NONE && !e->v.iuser1;
++}
++
++static void SV_Practice_CheckMap( void )
++{
++	if( practice.spawncount == svs.spawncount )
++		return;
++
++	memset( &practice, 0, sizeof( practice ));
++	memset( &g_practice_trail, 0, sizeof( g_practice_trail ));
++	practice.spawncount = svs.spawncount;
++}
++
++/*
++==============================================================================
++
++GRENADES
++
++==============================================================================
++*/
++static void SV_Practice_GiveItem( edict_t *player, const char *classname )
++{
++	edict_t *ent = SV_CreateNamedEntity( NULL, SV_AllocString( classname ));
++
++	if( !SV_IsValidEdict( ent ))
++		return;
++
++	VectorCopy( player->v.origin, ent->v.origin );
++	SetBits( ent->v.spawnflags, ITEM_NORESPAWN );
++
++	svgame.globals->time = sv.time;
++
++	if( svgame.dllFuncs.pfnSpawn( ent ) == -1 || ent->free )
++		return;
++
++	const int solid = ent->v.solid;
++
++	svgame.dllFuncs.pfnTouch( ent, player );
++
++	// wasn't picked up, don't leave it lying around
++	if( !ent->free && ent->v.solid == solid )
++		SV_FreeEdict( ent );
++}
++
++static void SV_Practice_GiveGrenades( edict_t *player )
++{
++	static const struct
++	{
++		const char *name;
++		int id;
++	} grenades[] =
++	{
++	{ "weapon_hegrenade", CS_HEGRENADE },
++	{ "weapon_smokegrenade", CS_SMOKEGRENADE },
++	{ "weapon_flashbang", CS_FLASHBANG },
++	};
++
++	if( Q_stricmp( GI->gamefolder, "cstrike" ) && Q_stricmp( GI->gamefolder, "czero" ))
++		return;
++
++	for( int i = 0; i < ARRAYSIZE( grenades ); i++ )
++	{
++		if( !FBitSet( player->v.weapons, BIT( grenades[i].id )))
++			SV_Practice_GiveItem( player, grenades[i].name );
++	}
++}
++
++static qboolean SV_Practice_IsThrownGrenade( const edict_t *e, const edict_t *owner )
++{
++	if( e->free || e->v.owner != owner || Q_strcmp( SV_GetString( e->v.classname ), "grenade" ))
++		return false;
++
++	// planted bomb has the same class name
++	return !Q_strstr( SV_GetString( e->v.model ), "c4" );
++}
++
++static qboolean SV_Practice_IsSeen( int num, int serial )
++{
++	for( int i = 0; i < ARRAYSIZE( practice.seen ); i++ )
++	{
++		if( practice.seen[i].num == num && practice.seen[i].serial == serial )
++			return true;
++	}
++
++	return false;
++}
++
++static void SV_Practice_StopFollow( sv_client_t *host_cl )
++{
++	if( g_practice_trail.following && host_cl )
++		host_cl->pViewEntity = NULL;
++
++	g_practice_trail.following = false;
++}
++
++static void SV_Practice_TrackGrenade( sv_client_t *host_cl )
++{
++	if( !sv_practice_nade_trail.value && !sv_practice_nade_follow.value )
++	{
++		SV_Practice_StopFollow( host_cl );
++		practice.grenade = 0;
++		g_practice_trail.num_points = 0;
++		return;
++	}
++
++	// look for a new throw
++	for( int i = svs.maxclients + 1; i < svgame.numEntities; i++ )
++	{
++		edict_t *e = SV_EdictNum( i );
++
++		if( !SV_Practice_IsThrownGrenade( e, host_cl->edict ) || SV_Practice_IsSeen( i, e->serialnumber ))
++			continue;
++
++		practice.seen[practice.next_seen].num = i;
++		practice.seen[practice.next_seen].serial = e->serialnumber;
++		practice.next_seen = ( practice.next_seen + 1 ) % ARRAYSIZE( practice.seen );
++		practice.grenade = i;
++		practice.serial = e->serialnumber;
++		practice.still_since = 0.0;
++		practice.next_point = 0.0;
++		g_practice_trail.num_points = 0;
++	}
++
++	if( !practice.grenade )
++		return;
++
++	edict_t *e = SV_EdictNum( practice.grenade );
++	const qboolean valid = !e->free && e->serialnumber == practice.serial;
++
++	if( valid && VectorLength( e->v.velocity ) > 20.0f )
++		practice.still_since = 0.0;
++	else if( !practice.still_since )
++		practice.still_since = sv.time;
++
++	// keep watching for a moment after it stops or explodes
++	const qboolean finished = practice.still_since && sv.time - practice.still_since > 1.5;
++
++	if( valid && !finished )
++	{
++		if( sv.time >= practice.next_point && g_practice_trail.num_points < PRACTICE_TRAIL_POINTS )
++		{
++			VectorCopy( e->v.origin, g_practice_trail.points[g_practice_trail.num_points] );
++			g_practice_trail.num_points++;
++			practice.next_point = sv.time + 0.02;
++		}
++
++		VectorCopy( e->v.origin, g_practice_trail.follow_pos );
++	}
++
++	g_practice_trail.trail_until = host.realtime + ( sv_practice_nade_trail.value ? 8.0 : 0.0 );
++
++	if( !finished && sv_practice_nade_follow.value )
++	{
++		g_practice_trail.following = true;
++
++		// also send entities around the grenade
++		if( valid ) host_cl->pViewEntity = e;
++		else host_cl->pViewEntity = NULL;
++	}
++	else SV_Practice_StopFollow( host_cl );
++
++	if( finished )
++		practice.grenade = 0;
++}
++
++/*
++==============================================================================
++
++TARGET BOTS
++
++==============================================================================
++*/
++qboolean SV_Practice_BotPinned( const sv_client_t *cl )
++{
++	const int index = cl - svs.clients;
++
++	SV_Practice_CheckMap();
++
++	return index >= 0 && index < MAX_CLIENTS && practice.pin[index].active;
++}
++
++static void SV_Practice_HoldBots( void )
++{
++	for( int i = 0; i < svs.maxclients && i < MAX_CLIENTS; i++ )
++	{
++		sv_client_t *cl = &svs.clients[i];
++
++		if( !practice.pin[i].active )
++			continue;
++
++		if( cl->state != cs_spawned || !FBitSet( cl->flags, FCL_FAKECLIENT ))
++		{
++			practice.pin[i].active = false;
++			continue;
++		}
++
++		if( !SV_Practice_Alive( cl->edict ))
++			continue;
++
++		float dx = cl->edict->v.origin[0] - practice.pin[i].origin[0];
++		float dy = cl->edict->v.origin[1] - practice.pin[i].origin[1];
++
++		// bring it back after respawn
++		if( dx * dx + dy * dy > 24.0f * 24.0f )
++		{
++			VectorCopy( practice.pin[i].origin, cl->edict->v.origin );
++			VectorClear( cl->edict->v.velocity );
++			SV_LinkEdict( cl->edict, false );
++		}
++	}
++}
++
++// find a free standing place where the host is looking
++static qboolean SV_Practice_AimPosition( edict_t *player, vec3_t out )
++{
++	vec3_t mins = { -16.0f, -16.0f, -36.0f };
++	vec3_t maxs = { 16.0f, 16.0f, 36.0f };
++	vec3_t start, end, forward;
++
++	VectorAdd( player->v.origin, player->v.view_ofs, start );
++	AngleVectors( player->v.v_angle, forward, NULL, NULL );
++	VectorMA( start, 8192.0f, forward, end );
++
++	trace_t tr = SV_Move( start, vec3_origin, vec3_origin, end, MOVE_NOMONSTERS, player, false );
++
++	if( tr.fraction == 1.0f )
++		return false;
++
++	VectorMA( tr.endpos, 20.0f, tr.plane.normal, out );
++
++	if( tr.plane.normal[2] > 0.7f )
++		out[2] = tr.endpos[2] + 37.0f;
++
++	for( int i = 0; i < 6; i++, out[2] += 8.0f )
++	{
++		trace_t hull = SV_Move( out, mins, maxs, out, MOVE_NORMAL, player, false );
++
++		if( !hull.startsolid )
++			return true;
++	}
++
++	return false;
++}
++
++static void SV_Practice_BotPlace_f( void )
++{
++	sv_client_t *host_cl = SV_Practice_Host();
++	vec3_t pos;
++
++	if( !host_cl )
++	{
++		Con_Printf( "bot_place: only works on your own server\n" );
++		return;
++	}
++
++	SV_Practice_CheckMap();
++
++	// prefer bots which aren't placed yet, then move placed ones in turn
++	int chosen = -1;
++
++	for( int pass = 0; pass < 2 && chosen < 0; pass++ )
++	{
++		for( int n = 0; n < svs.maxclients && n < MAX_CLIENTS; n++ )
++		{
++			const int i = ( practice.next_pin + n ) % Q_min( svs.maxclients, MAX_CLIENTS );
++			const sv_client_t *cl = &svs.clients[i];
++
++			if( cl->state != cs_spawned || !FBitSet( cl->flags, FCL_FAKECLIENT ) || !SV_Practice_Alive( cl->edict ))
++				continue;
++
++			if( pass == 0 && practice.pin[i].active )
++				continue;
++
++			chosen = i;
++			break;
++		}
++	}
++
++	if( chosen < 0 )
++	{
++		Con_Printf( "bot_place: add a bot first\n" );
++		return;
++	}
++
++	if( !SV_Practice_AimPosition( host_cl->edict, pos ))
++	{
++		Con_Printf( "bot_place: no room there, aim at the floor\n" );
++		return;
++	}
++
++	practice.pin[chosen].active = true;
++	VectorCopy( pos, practice.pin[chosen].origin );
++	practice.next_pin = chosen + 1;
++
++	edict_t *bot = svs.clients[chosen].edict;
++
++	VectorCopy( pos, bot->v.origin );
++	VectorClear( bot->v.velocity );
++	SV_LinkEdict( bot, false );
++}
++
++static void SV_Practice_ReflexStop( void );
++
++static void SV_Practice_BotRelease_f( void )
++{
++	SV_Practice_ReflexStop();
++	memset( practice.pin, 0, sizeof( practice.pin ));
++}
++
++static void SV_Practice_Noclip_f( void )
++{
++	sv_client_t *host_cl = SV_Practice_Host();
++
++	if( !host_cl )
++	{
++		Con_Printf( "practice_noclip: only works on your own server\n" );
++		return;
++	}
++
++	edict_t *player = host_cl->edict;
++
++	if( !SV_Practice_Alive( player ))
++		return;
++
++	player->v.movetype = player->v.movetype == MOVETYPE_NOCLIP ? MOVETYPE_WALK : MOVETYPE_NOCLIP;
++	Con_Printf( "noclip %s\n", player->v.movetype == MOVETYPE_NOCLIP ? "ON" : "OFF" );
++}
++
++/*
++==============================================================================
++
++REFLEXES
++
++A bot is hidden, then suddenly appears in view and waits to be hit
++
++==============================================================================
++*/
++static void SV_Practice_ReflexVisible( edict_t *bot, qboolean visible )
++{
++	if( visible )
++		ClearBits( bot->v.effects, EF_NODRAW );
++	else
++		SetBits( bot->v.effects, EF_NODRAW );
++
++	bot->v.solid = visible ? SOLID_SLIDEBOX : SOLID_NOT;
++	bot->v.takedamage = visible ? DAMAGE_AIM : DAMAGE_NO;
++	bot->v.health = visible ? 10000.0f : 100.0f; // it must survive any hit, or the round ends
++	SV_LinkEdict( bot, false );
++}
++
++static void SV_Practice_ReflexStop( void )
++{
++	const int index = practice.reflex.slot - 1;
++
++	if( index < 0 )
++		return;
++
++	practice.reflex.slot = 0;
++	practice.pin[index].active = false;
++
++	const sv_client_t *cl = &svs.clients[index];
++
++	if( cl->state == cs_spawned && FBitSet( cl->flags, FCL_FAKECLIENT ) && cl->edict && cl->edict->v.deadflag == DEAD_NO )
++	{
++		SV_Practice_ReflexVisible( cl->edict, true );
++		cl->edict->v.health = 100.0f;
++	}
++}
++
++static void SV_Practice_ReflexSay( const char *text )
++{
++	SV_Practice_Tell( 1, text );
++}
++
++static void SV_Practice_ReflexWait( void )
++{
++	practice.reflex.shown = false;
++	practice.reflex.next = sv.time + COM_RandomFloat( 1.0f, 3.0f );
++}
++
++static void SV_Practice_ReflexResult( int ms )
++{
++	char text[128];
++
++	practice.reflex.done++;
++
++	if( ms >= 0 )
++	{
++		practice.reflex.hits++;
++		practice.reflex.total += ms;
++
++		if( practice.reflex.hits == 1 || ms < practice.reflex.best )
++			practice.reflex.best = ms;
++	}
++
++	if( practice.reflex.done < practice.reflex.rounds )
++	{
++		if( ms >= 0 )
++			Q_snprintf( text, sizeof( text ), "%i ms  (%i/%i)", ms, practice.reflex.done, practice.reflex.rounds );
++		else
++			Q_snprintf( text, sizeof( text ), "TRUOT  (%i/%i)", practice.reflex.done, practice.reflex.rounds );
++
++		SV_Practice_ReflexSay( text );
++		SV_Practice_ReflexWait();
++		return;
++	}
++
++	if( practice.reflex.hits )
++	{
++		Q_snprintf( text, sizeof( text ), "Trung %i/%i, trung binh %i ms, nhanh nhat %i ms", practice.reflex.hits,
++			practice.reflex.rounds, practice.reflex.total / practice.reflex.hits, practice.reflex.best );
++	}
++	else Q_snprintf( text, sizeof( text ), "Truot ca %i lan", practice.reflex.rounds );
++
++	SV_Practice_ReflexSay( text );
++	SV_Practice_ReflexStop();
++}
++
++// random standing place in front of the player which he can see
++static qboolean SV_Practice_ReflexPosition( edict_t *player, vec3_t out )
++{
++	vec3_t mins = { -16.0f, -16.0f, -36.0f };
++	vec3_t maxs = { 16.0f, 16.0f, 36.0f };
++	vec3_t eye;
++
++	VectorAdd( player->v.origin, player->v.view_ofs, eye );
++
++	for( int i = 0; i < 64; i++ )
++	{
++		const float yaw = DEG2RAD( player->v.v_angle[YAW] + COM_RandomFloat( -35.0f, 35.0f ));
++		const float dist = COM_RandomFloat( 150.0f, 900.0f );
++		vec3_t point = { player->v.origin[0] + cos( yaw ) * dist, player->v.origin[1] + sin( yaw ) * dist, player->v.origin[2] };
++		vec3_t down = { point[0], point[1], point[2] - 256.0f };
++
++		// find the floor under it
++		trace_t tr = SV_Move( point, mins, maxs, down, MOVE_NORMAL, player, false );
++
++		if( tr.startsolid || tr.allsolid || tr.fraction == 1.0f || tr.plane.normal[2] < 0.7f )
++			continue;
++
++		VectorCopy( tr.endpos, out );
++
++		trace_t sight = SV_Move( eye, vec3_origin, vec3_origin, out, MOVE_NOMONSTERS, player, false );
++
++		if( sight.fraction == 1.0f )
++			return true;
++	}
++
++	return false;
++}
++
++static void SV_Practice_ReflexFrame( sv_client_t *host_cl )
++{
++	const int index = practice.reflex.slot - 1;
++
++	if( index < 0 )
++		return;
++
++	sv_client_t *cl = &svs.clients[index];
++
++	if( cl->state != cs_spawned || !FBitSet( cl->flags, FCL_FAKECLIENT ) || !cl->edict )
++	{
++		practice.reflex.slot = 0;
++		practice.pin[index].active = false;
++		SV_Practice_ReflexSay( "Bot da thoat, dung tap phan xa" );
++		return;
++	}
++
++	// wait for the next round
++	if( !SV_Practice_Alive( host_cl->edict ) || !SV_Practice_Alive( cl->edict ))
++	{
++		SV_Practice_ReflexWait();
++		return;
++	}
++
++	if( !practice.reflex.shown )
++	{
++		vec3_t pos;
++
++		// the game shows it again after respawn
++		SV_Practice_ReflexVisible( cl->edict, false );
++
++		if( sv.time < practice.reflex.next )
++			return;
++
++		if( !SV_Practice_ReflexPosition( host_cl->edict, pos ))
++		{
++			practice.reflex.next = sv.time + 0.5;
++			SV_Practice_ReflexSay( "Hay nhin ra cho trong" );
++			return;
++		}
++
++		practice.pin[index].active = true;
++		VectorCopy( pos, practice.pin[index].origin );
++		VectorCopy( pos, cl->edict->v.origin );
++		VectorClear( cl->edict->v.velocity );
++		SV_Practice_ReflexVisible( cl->edict, true );
++
++		practice.reflex.shown = true;
++		practice.reflex.since = sv.time;
++		practice.reflex.next = sv.time + 3.0;
++	}
++	else if( sv.time >= practice.reflex.next )
++	{
++		SV_Practice_ReflexResult( -1 );
++	}
++}
++
++static void SV_Practice_ReflexStart_f( void )
++{
++	sv_client_t *host_cl = SV_Practice_Host();
++	int chosen = -1;
++
++	if( !host_cl )
++	{
++		Con_Printf( "reflex_start: only works on your own server\n" );
++		return;
++	}
++
++	SV_Practice_CheckMap();
++	SV_Practice_ReflexStop();
++
++	// teammates can't be damaged, so look for an enemy bot
++	for( int i = 0; i < svs.maxclients && i < MAX_CLIENTS; i++ )
++	{
++		const sv_client_t *cl = &svs.clients[i];
++
++		if( cl->state != cs_spawned || !FBitSet( cl->flags, FCL_FAKECLIENT ) || !cl->edict )
++			continue;
++
++#if !XASH_DEDICATED
++		const int side = CL_Team_Side( i + 1 );
++
++		if( side && side == CL_Team_Side( 1 ))
++			continue;
++#endif
++		chosen = i;
++		break;
++	}
++
++	if( chosen < 0 )
++	{
++		SV_Practice_ReflexSay( "Can 1 bot o doi doi phuong (yb add)" );
++		return;
++	}
++
++	memset( &practice.reflex, 0, sizeof( practice.reflex ));
++	practice.reflex.slot = chosen + 1;
++	practice.reflex.rounds = Cmd_Argc() > 1 ? bound( 1, Q_atoi( Cmd_Argv( 1 )), 100 ) : 10;
++
++	// stands still and doesn't shoot while pinned
++	practice.pin[chosen].active = true;
++	VectorCopy( svs.clients[chosen].edict->v.origin, practice.pin[chosen].origin );
++
++	SV_Practice_ReflexWait();
++	SV_Practice_ReflexSay( "Tap phan xa: bot hien ra thi ban trung" );
++}
++
++/*
++==============================================================================
++
++HITS
++
++Bullets and knife do damage while the shooter command is running,
++so compare health of everyone before and after it
++
++==============================================================================
++*/
++void SV_Practice_PreCmd( const sv_client_t *cl )
++{
++	if( !SV_Practice_Host( ))
++		return;
++
++	for( int i = 0; i < svs.maxclients && i < MAX_CLIENTS; i++ )
++	{
++		const sv_client_t *other = &svs.clients[i];
++		const qboolean alive = other->state == cs_spawned && other != cl && other->edict && other->edict->v.deadflag == DEAD_NO;
++
++		practice.health[i] = alive ? (int)ceil( other->edict->v.health ) : 0;
++	}
++}
++
++void SV_Practice_PostCmd( const sv_client_t *cl )
++{
++	const sv_client_t *host_cl = SV_Practice_Host();
++	const int shooter = cl - svs.clients;
++
++	if( !host_cl )
++		return;
++
++	for( int i = 0; i < svs.maxclients && i < MAX_CLIENTS; i++ )
++	{
++		const sv_client_t *other = &svs.clients[i];
++
++		if( practice.health[i] <= 0 || other->state != cs_spawned )
++			continue;
++
++		const int health = Q_max( 0, (int)ceil( other->edict->v.health ));
++		const int damage = practice.health[i] - health;
++
++		practice.health[i] = 0;
++
++		if( damage > 0 && shooter >= 0 && shooter < MAX_CLIENTS )
++			practice.damage[shooter] += damage;
++
++		if( damage > 0 && cl == host_cl && i + 1 == practice.reflex.slot && practice.reflex.shown )
++		{
++			SV_Practice_ReflexVisible( other->edict, false );
++			SV_Practice_ReflexResult( (int)(( sv.time - practice.reflex.since ) * 1000.0 ));
++		}
++#if !XASH_DEDICATED
++		if( damage > 0 && cl == host_cl )
++			CL_FX_Damage( damage, health <= 0 || other->edict->v.deadflag != DEAD_NO );
++#endif
++	}
++}
++
++// index starts from 1
++qboolean SV_Practice_IsBot( int index )
++{
++	if( !SV_Active() || index < 1 || index > svs.maxclients )
++		return false;
++
++	return FBitSet( svs.clients[index - 1].flags, FCL_FAKECLIENT ) != 0;
++}
++
++// returns damage done by player since the last call
++int SV_Practice_TakeDamage( int index )
++{
++	if( index < 1 || index > MAX_CLIENTS )
++		return 0;
++
++	const int damage = practice.damage[index - 1];
++
++	practice.damage[index - 1] = 0;
++	return damage;
++}
++
++void SV_Practice_OpenVote( qboolean open )
++{
++	practice.voting = open;
++	memset( practice.vote, 0, sizeof( practice.vote ));
++}
++
++// returns chosen number or zero, index starts from 1
++int SV_Practice_Vote( int index )
++{
++	if( !SV_Active() || index < 1 || index > MAX_CLIENTS || index > svs.maxclients || svs.clients[index - 1].state != cs_spawned )
++		return 0;
++
++	return practice.vote[index - 1];
++}
++
++// players vote by saying a number, command is already tokenized
++void SV_Practice_ClientCommand( const sv_client_t *cl )
++{
++	const int index = cl - svs.clients;
++
++	if( !practice.voting || index < 0 || index >= MAX_CLIENTS || Cmd_Argc() != 2 )
++		return;
++
++	if( Q_stricmp( Cmd_Argv( 0 ), "say" ) && Q_stricmp( Cmd_Argv( 0 ), "say_team" ))
++		return;
++
++	const char *s = Cmd_Argv( 1 );
++
++	if( s[0] >= '1' && s[0] <= '9' && !s[1] )
++		practice.vote[index] = s[0] - '0';
++}
++
++// shows a line in the middle of one player's screen
++void SV_Practice_Tell( int index, const char *text )
++{
++	if( !SV_Active() || index < 1 || index > svs.maxclients )
++		return;
++
++	sv_client_t *cl = &svs.clients[index - 1];
++
++	if( cl->state != cs_spawned || FBitSet( cl->flags, FCL_FAKECLIENT ))
++		return;
++
++	MSG_BeginServerCmd( &cl->netchan.message, svc_centerprint );
++	MSG_WriteString( &cl->netchan.message, text );
++	SV_ClientPrintf( cl, "%s\n", text );
++}
++
++// for the host's team bar, index starts from 1
++void SV_Practice_PlayerStatus( int index, int *health, const char **weaponmodel )
++{
++	if( !SV_Practice_Host() || index < 1 || index > svs.maxclients )
++		return;
++
++	const sv_client_t *cl = &svs.clients[index - 1];
++
++	if( cl->state != cs_spawned || !cl->edict )
++		return;
++
++	*health = Q_max( 0, (int)ceil( cl->edict->v.health ));
++	*weaponmodel = SV_GetString( cl->edict->v.weaponmodel );
++}
++
++void SV_Practice_Frame( void )
++{
++	SV_Practice_CheckMap();
++	SV_Practice_HoldBots();
++
++	sv_client_t *host_cl = SV_Practice_Host();
++
++	if( !host_cl )
++		return;
++
++	if( sv_practice_nades.value && sv.time >= practice.next_give && SV_Practice_Alive( host_cl->edict ))
++	{
++		practice.next_give = sv.time + 0.7;
++		SV_Practice_GiveGrenades( host_cl->edict );
++	}
++
++	SV_Practice_TrackGrenade( host_cl );
++	SV_Practice_ReflexFrame( host_cl );
++}
++
++void SV_Practice_Init( void )
++{
++	Cvar_RegisterVariable( &sv_practice_nades );
++	Cvar_RegisterVariable( &sv_practice_nade_trail );
++	Cvar_RegisterVariable( &sv_practice_nade_follow );
++	Cmd_AddRestrictedCommand( "practice_noclip", SV_Practice_Noclip_f, "toggle noclip on your own server" );
++	Cmd_AddRestrictedCommand( "bot_place", SV_Practice_BotPlace_f, "put a standing target bot where you aim" );
++	Cmd_AddRestrictedCommand( "reflex_start", SV_Practice_ReflexStart_f, "reaction time training with a bot" );
++	Cmd_AddRestrictedCommand( "reflex_stop", SV_Practice_ReflexStop, "stop reaction time training" );
++	Cmd_AddRestrictedCommand( "bot_release", SV_Practice_BotRelease_f, "free placed bots" );
++}
+diff --git a/ref/gl/gl_image.c b/ref/gl/gl_image.c
+index d89c089..a485e3d 100644
+--- a/ref/gl/gl_image.c
++++ b/ref/gl/gl_image.c
+@@ -423,6 +423,81 @@ static int GL_CalcMipmapCount( gl_texture_t *tex, qboolean haveBuffer )
+ 	return mipcount + 1;
+ }
+ 
++/*
++================
++GL_ApplyPicmip
++
++reduce resolution of world and model textures for weak devices
++================
++*/
++static void GL_ApplyPicmip( gl_texture_t *tex, const rgbdata_t *pic )
++{
++	static cvar_t *r_picmip = NULL;
++
++	if( !r_picmip )
++		r_picmip = gEngfuncs.pfnGetCvarPointer( "r_picmip" );
++
++	// only plain 2D images can be resampled, HUD pictures and internal textures stay as is
++	if( !r_picmip || tex->target != GL_TEXTURE_2D || tex->name[0] == '*' || FBitSet( tex->flags, TF_NOMIPMAP|TF_NORMALMAP ))
++		return;
++
++	if(( pic->type != PF_RGBA_32 && pic->type != PF_BGRA_32 ) || pic->numMips > 1 || pic->depth > 1 )
++		return;
++
++	for( int i = bound( 0, (int)r_picmip->value, 3 ); i > 0 && tex->width > 32 && tex->height > 32; i-- )
++	{
++		tex->width >>= 1;
++		tex->height >>= 1;
++	}
++}
++
++/*
++================
++GL_ApplySaturation
++
++change color saturation of the image before uploading
++================
++*/
++static void GL_ApplySaturation( const gl_texture_t *tex, rgbdata_t *pic )
++{
++	static cvar_t *r_saturation = NULL;
++
++	if( !r_saturation )
++		r_saturation = gEngfuncs.pfnGetCvarPointer( "r_saturation" );
++
++	if( !r_saturation || r_saturation->value == 1.0f || !pic->buffer )
++		return;
++
++	if( tex->name[0] == '*' || FBitSet( tex->flags, TF_NORMALMAP ))
++		return;
++
++	int bpp, red;
++
++	switch( pic->type )
++	{
++	case PF_RGBA_32: bpp = 4; red = 0; break;
++	case PF_BGRA_32: bpp = 4; red = 2; break;
++	case PF_RGB_24: bpp = 3; red = 0; break;
++	case PF_BGR_24: bpp = 3; red = 2; break;
++	default: return;
++	}
++
++	const int scale = bound( 0.0f, r_saturation->value, 3.0f ) * 256.0f;
++	const int blue = 2 - red;
++	byte *p = pic->buffer;
++
++	for( size_t i = 0; i + bpp <= pic->size; i += bpp, p += bpp )
++	{
++		const int gray = ( p[red] * 77 + p[1] * 150 + p[blue] * 29 ) >> 8;
++
++		for( int c = 0; c < 3; c++ )
++		{
++			int v = gray + (( p[c] - gray ) * scale ) / 256;
++			p[c] = bound( 0, v, 255 );
++		}
++	}
++}
++
+ /*
+ ================
+ GL_SetTextureDimensions
+@@ -992,6 +1067,7 @@ static qboolean GL_UploadTexture( gl_texture_t *tex, rgbdata_t *pic )
+ 	}
+ 
+ 	GL_SetTextureDimensions( tex, pic->width, pic->height, pic->depth );
++	GL_ApplyPicmip( tex, pic );
+ 	GL_SetTextureFormat( tex, pic->type, pic->flags );
+ 
+ 	tex->fogParams[0] = pic->fogParams[0];
+@@ -1170,6 +1246,7 @@ static void GL_ProcessImage( gl_texture_t *tex, rgbdata_t *pic )
+ 
+ 		if( FBitSet( tex->flags, TF_LUMINANCE ))
+ 			ClearBits( pic->flags, IMAGE_HAS_COLOR );
++		else GL_ApplySaturation( tex, pic );
+ 	}
+ }
+ 
+diff --git a/ref/gl/gl_studio.c b/ref/gl/gl_studio.c
+index 39873fb..2c52452 100644
+--- a/ref/gl/gl_studio.c
++++ b/ref/gl/gl_studio.c
+@@ -3319,6 +3319,39 @@ void R_RunViewmodelEvents( void )
+ R_DrawViewModel
+ =================
+ */
++/*
++=================
++R_LoadViewModelProjection
++
++draw viewmodel with its own field of view, relative to 90 degrees,
++so the aspect ratio of the world projection is preserved
++=================
++*/
++static qboolean R_LoadViewModelProjection( void )
++{
++	static cvar_t *viewmodel_fov = NULL;
++	matrix4x4 m;
++
++	if( !viewmodel_fov )
++		viewmodel_fov = gEngfuncs.pfnGetCvarPointer( "viewmodel_fov" );
++
++	if( !viewmodel_fov || viewmodel_fov->value <= 0.0f || FBitSet( RI.rvp.flags, RF_DRAW_OVERVIEW ))
++		return false;
++
++	float fov = bound( 50.0f, viewmodel_fov->value, 130.0f );
++	float scale = 1.0f / tan( fov * M_PI_F / 360.0f );
++
++	Matrix4x4_Copy( m, RI.projectionMatrix );
++	m[0][0] *= scale;
++	m[1][1] *= scale;
++
++	pglMatrixMode( GL_PROJECTION );
++	GL_LoadMatrix( m );
++	pglMatrixMode( GL_MODELVIEW );
++
++	return true;
++}
++
+ void R_DrawViewModel( void )
+ {
+ 	cl_entity_t	*view = tr.viewent;
+@@ -3348,6 +3381,8 @@ void R_DrawViewModel( void )
+ 	pglDepthRange( gldepthmin, gldepthmin + VIEWMODEL_DEPTH_RANGE * ( gldepthmax - gldepthmin ));
+ 	RI.currentmodel = RI.currententity->model;
+ 
++	qboolean custom_fov = R_LoadViewModelProjection();
++
+ 	switch( RI.currententity->model->type )
+ 	{
+ 	case mod_alias:
+@@ -3361,6 +3396,13 @@ void R_DrawViewModel( void )
+ 
+ 	// restore depth range
+ 	pglDepthRange( gldepthmin, gldepthmax );
++
++	if( custom_fov )
++	{
++		pglMatrixMode( GL_PROJECTION );
++		GL_LoadMatrix( RI.projectionMatrix );
++		pglMatrixMode( GL_MODELVIEW );
++	}
+ }
+ 
+ /*
