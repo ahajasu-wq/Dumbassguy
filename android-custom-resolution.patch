@@ -188,10 +188,10 @@ index 0000000..a27de56
 +}
 diff --git a/engine/client/cl_cs2fx.c b/engine/client/cl_cs2fx.c
 new file mode 100644
-index 0000000..a3bed8b
+index 0000000..ed15fa8
 --- /dev/null
 +++ b/engine/client/cl_cs2fx.c
-@@ -0,0 +1,804 @@
+@@ -0,0 +1,805 @@
 +/*
 +cl_cs2fx.c - optional kill banner, bullet tracers and recoil dot for CS-style games
 +
@@ -512,6 +512,7 @@ index 0000000..a3bed8b
 +			recoildot.time = host.realtime;
 +			CL_Spray_Bullet( start, hit );
 +			CL_HitGlow_Shot( start, end );
++			CL_FXBalls_Shot( start, end );
 +		}
 +	}
 +	else if( !VectorCompare( start, tracer.origin ))
@@ -980,7 +981,7 @@ index 0000000..a3bed8b
 +	CL_FXInspect_Init();
 +	CL_FXSkin_Init();
 +	CL_HitGlow_Init();
-+	CL_DuckView_Init();
++	CL_FXBalls_Init();
 +	CL_FXServers_Init();
 +	Cvar_RegisterVariable( &r_saturation );
 +	Cvar_RegisterVariable( &r_sharpness );
@@ -1010,6 +1011,423 @@ index 245b8f7..5243f2f 100644
  				return true;
  			}
  
+diff --git a/engine/client/cl_frame.c b/engine/client/cl_frame.c
+index aace8cf..2aa235c 100644
+--- a/engine/client/cl_frame.c
++++ b/engine/client/cl_frame.c
+@@ -1322,6 +1322,9 @@ void CL_EmitEntities( void )
+ 	// evaluate temp entities
+ 	CL_TempEntUpdate ();
+ 
++	// aim training
++	CL_FXBalls_Frame();
++
+ 	// fire events (client and server)
+ 	CL_FireEvents ();
+ 
+diff --git a/engine/client/cl_fxballs.c b/engine/client/cl_fxballs.c
+new file mode 100644
+index 0000000..46194ff
+--- /dev/null
++++ b/engine/client/cl_fxballs.c
+@@ -0,0 +1,397 @@
++/*
++cl_fxballs.c - aim training with floating balls
++Copyright (C) 2026 Xash3D FWGS contributors
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++*/
++
++#include "common.h"
++#include "client.h"
++#include "mod_local.h"
++#include "pm_local.h"
++#include "entity_types.h"
++
++// The balls exist only on this client, so it works on any server. They are real
++// objects in the world: a glowing sprite drawn by the renderer, hidden by walls.
++// A shot hits a ball when the bullet line of the shot passes through it.
++
++#define MAX_BALLS      16
++#define POP_TIME       0.18
++
++static CVAR_DEFINE_AUTO( balls_count, "5", FCVAR_ARCHIVE, "balls at the same time, 1 - 16" );
++static CVAR_DEFINE_AUTO( balls_total, "30", FCVAR_ARCHIVE, "balls to shoot in one training" );
++static CVAR_DEFINE_AUTO( balls_size, "10", FCVAR_ARCHIVE, "radius of a ball in units, 3 - 40" );
++static CVAR_DEFINE_AUTO( balls_distance, "350", FCVAR_ARCHIVE, "distance to balls in units, 100 - 1500" );
++static CVAR_DEFINE_AUTO( balls_move, "0", FCVAR_ARCHIVE, "balls fly slowly, 0 - stand still" );
++static CVAR_DEFINE_AUTO( balls_color, "255 70 70", FCVAR_ARCHIVE, "color of balls, R G B" );
++static CVAR_DEFINE_AUTO( balls_model, "sprites/glow01.spr", FCVAR_ARCHIVE, "sprite of a ball" );
++
++typedef struct
++{
++	qboolean   used;
++	double     spawn;  // when it appeared
++	double     pop;    // when it was hit, 0 - alive
++	vec3_t     origin;
++	vec3_t     velocity;
++	cl_entity_t ent;
++} ball_t;
++
++static struct
++{
++	qboolean active;
++	int      servercount;
++	model_t  *model;
++	float    width;     // size of the sprite in units
++	ball_t   balls[MAX_BALLS];
++	int      spawned, hits, shots;
++	double   reaction;  // sum of milliseconds
++	double   start;
++} balls;
++
++static void CL_Balls_Eye( vec3_t eye )
++{
++	VectorAdd( cl.simorg, cl.viewheight, eye );
++}
++
++static qboolean CL_Balls_Visible( const vec3_t from, const vec3_t to )
++{
++	vec3_t a, b;
++
++	VectorCopy( from, a );
++	VectorCopy( to, b );
++
++	return CL_TraceLine( a, b, PM_WORLD_ONLY ).fraction == 1.0f;
++}
++
++static float CL_Balls_Distance( const vec3_t a, const vec3_t b )
++{
++	vec3_t delta;
++
++	VectorSubtract( a, b, delta );
++	return VectorLength( delta );
++}
++
++static void CL_Balls_Stop( void )
++{
++	balls.active = false;
++}
++
++static qboolean CL_Balls_Pick( vec3_t out )
++{
++	const float radius = bound( 3.0f, balls_size.value, 40.0f );
++	const float distance = bound( 100.0f, balls_distance.value, 1500.0f );
++	vec3_t eye;
++
++	CL_Balls_Eye( eye );
++
++	for( int i = 0; i < 40; i++ )
++	{
++		vec3_t angles = { COM_RandomFloat( -20.0f, 20.0f ), cl.viewangles[YAW] + COM_RandomFloat( -50.0f, 50.0f ), 0.0f };
++		vec3_t forward, point;
++		qboolean free = true;
++
++		AngleVectors( angles, forward, NULL, NULL );
++		VectorMA( eye, distance * COM_RandomFloat( 0.6f, 1.4f ), forward, point );
++
++		if( !CL_Balls_Visible( eye, point ))
++			continue;
++
++		for( int j = 0; j < MAX_BALLS; j++ )
++		{
++			if( balls.balls[j].used && CL_Balls_Distance( balls.balls[j].origin, point ) < radius * 3.0f )
++				free = false;
++		}
++
++		if( free )
++		{
++			VectorCopy( point, out );
++			return true;
++		}
++	}
++
++	return false;
++}
++
++static void CL_Balls_Color( byte *rgb )
++{
++	int r = 255, g = 70, b = 70;
++
++	sscanf( balls_color.string, "%i %i %i", &r, &g, &b );
++	rgb[0] = bound( 0, r, 255 );
++	rgb[1] = bound( 0, g, 255 );
++	rgb[2] = bound( 0, b, 255 );
++}
++
++static void CL_Balls_Spawn( ball_t *ball )
++{
++	vec3_t origin;
++
++	if( !CL_Balls_Pick( origin ))
++		return;
++
++	memset( ball, 0, sizeof( *ball ));
++	ball->used = true;
++	ball->spawn = host.realtime;
++	VectorCopy( origin, ball->origin );
++
++	if( balls_move.value )
++	{
++		const float speed = COM_RandomFloat( 40.0f, 110.0f );
++
++		ball->velocity[0] = COM_RandomFloat( -1.0f, 1.0f );
++		ball->velocity[1] = COM_RandomFloat( -1.0f, 1.0f );
++		ball->velocity[2] = COM_RandomFloat( -0.5f, 0.5f );
++		VectorNormalize( ball->velocity );
++		VectorScale( ball->velocity, speed, ball->velocity );
++	}
++
++	balls.spawned++;
++}
++
++static void CL_Balls_Result( void )
++{
++	char text[160];
++	const double seconds = host.realtime - balls.start;
++	const int accuracy = balls.shots ? balls.hits * 100 / balls.shots : 0;
++	const int average = balls.hits ? (int)( balls.reaction / balls.hits ) : 0;
++
++	Q_snprintf( text, sizeof( text ), "Xong: %i bong, chinh xac %i%%, trung binh %i ms, %.1f giay", balls.hits, accuracy, average, seconds );
++	CL_CenterPrint( text, clgame.scrInfo.iHeight * 0.7f );
++	Con_Printf( "%s\n", text );
++}
++
++static void CL_Balls_Draw( ball_t *ball, double now )
++{
++	byte rgb[3];
++	float scale = bound( 3.0f, balls_size.value, 40.0f ) * 2.0f * 1.3f / balls.width;
++	int alpha = 255;
++
++	if( ball->pop > 0.0 )
++	{
++		// burst: gets bigger and fades
++		const float age = ( now - ball->pop ) / POP_TIME;
++
++		scale *= 1.0f + age * 1.2f;
++		alpha = bound( 0.0f, 255.0f * ( 1.0f - age ), 255.0f );
++	}
++
++	CL_Balls_Color( rgb );
++
++	memset( &ball->ent, 0, sizeof( ball->ent ));
++	ball->ent.model = balls.model;
++	VectorCopy( ball->origin, ball->ent.origin );
++	VectorCopy( ball->origin, ball->ent.curstate.origin );
++	VectorCopy( ball->origin, ball->ent.prevstate.origin );
++	ball->ent.curstate.rendermode = kRenderTransAdd;
++	ball->ent.curstate.renderamt = alpha;
++	ball->ent.curstate.rendercolor.r = rgb[0];
++	ball->ent.curstate.rendercolor.g = rgb[1];
++	ball->ent.curstate.rendercolor.b = rgb[2];
++	ball->ent.curstate.scale = scale;
++	ball->ent.curstate.frame = 0;
++
++	CL_AddVisibleEntity( &ball->ent, ET_NORMAL );
++}
++
++void CL_FXBalls_Frame( void )
++{
++	if( !balls.active )
++		return;
++
++	// left the game or changed the map
++	if( cls.state != ca_active || cl.servercount != balls.servercount )
++	{
++		CL_Balls_Stop();
++		return;
++	}
++
++	const double now = host.realtime;
++	const float dt = bound( 0.0f, host.frametime, 0.1f );
++	const int count = bound( 1, (int)balls_count.value, MAX_BALLS );
++	const float distance = bound( 100.0f, balls_distance.value, 1500.0f );
++	vec3_t eye;
++	int alive = 0;
++
++	CL_Balls_Eye( eye );
++
++	for( int i = 0; i < MAX_BALLS; i++ )
++	{
++		ball_t *ball = &balls.balls[i];
++
++		if( !ball->used )
++			continue;
++
++		if( ball->pop > 0.0 )
++		{
++			if( now - ball->pop > POP_TIME )
++			{
++				ball->used = false;
++				continue;
++			}
++		}
++		else
++		{
++			alive++;
++
++			if( !VectorIsNull( ball->velocity ))
++			{
++				vec3_t next;
++
++				VectorMA( ball->origin, dt, ball->velocity, next );
++
++				// turn around at walls and when too far or too close
++				const float far = CL_Balls_Distance( next, eye );
++
++				if( !CL_Balls_Visible( eye, next ) || far > distance * 1.6f || far < distance * 0.4f )
++					VectorNegate( ball->velocity, ball->velocity );
++				else
++					VectorCopy( next, ball->origin );
++			}
++		}
++
++		CL_Balls_Draw( ball, now );
++	}
++
++	// finished
++	if( balls.hits >= (int)balls_total.value )
++	{
++		for( int i = 0; i < MAX_BALLS; i++ )
++		{
++			if( balls.balls[i].used && balls.balls[i].pop <= 0.0 )
++				return;
++		}
++
++		CL_Balls_Result();
++		CL_Balls_Stop();
++		return;
++	}
++
++	// fill up to the wanted number, no more than the total
++	for( int i = 0; i < MAX_BALLS && alive < count && balls.spawned < (int)balls_total.value; i++ )
++	{
++		if( balls.balls[i].used )
++			continue;
++
++		CL_Balls_Spawn( &balls.balls[i] );
++
++		if( balls.balls[i].used )
++			alive++;
++		else break;
++	}
++}
++
++void CL_FXBalls_Shot( const float *start, const float *end )
++{
++	if( !balls.active )
++		return;
++
++	vec3_t from, to, dir;
++	VectorCopy( start, from );
++	VectorCopy( end, to );
++	VectorSubtract( to, from, dir );
++
++	const float length = VectorNormalizeLength( dir );
++
++	if( length < 1.0f )
++		return;
++
++	// a wall is closer than a ball
++	const float wall = CL_TraceLine( from, to, PM_WORLD_ONLY ).fraction * length;
++	const float radius = bound( 3.0f, balls_size.value, 40.0f );
++	ball_t *best = NULL;
++	float best_time = 1e9f;
++
++	balls.shots++;
++
++	for( int i = 0; i < MAX_BALLS; i++ )
++	{
++		ball_t *ball = &balls.balls[i];
++		vec3_t delta;
++
++		if( !ball->used || ball->pop > 0.0 )
++			continue;
++
++		VectorSubtract( ball->origin, from, delta );
++
++		const float t = DotProduct( delta, dir );
++
++		if( t < 0.0f || t > wall || t >= best_time )
++			continue;
++
++		if( DotProduct( delta, delta ) - t * t > radius * radius )
++			continue;
++
++		best = ball;
++		best_time = t;
++	}
++
++	if( !best )
++		return;
++
++	best->pop = host.realtime;
++	balls.hits++;
++	balls.reaction += ( host.realtime - best->spawn ) * 1000.0;
++	S_StartLocalSound( "buttons/bell1.wav", 0.6f, false );
++}
++
++static void CL_BallsStart_f( void )
++{
++	if( cls.state != ca_active )
++	{
++		Con_Printf( "balls_start: join a game first\n" );
++		return;
++	}
++
++	balls.model = Mod_ForName( balls_model.string, false, false );
++
++	if( !balls.model || balls.model->type != mod_sprite )
++	{
++		Con_Printf( "balls_start: sprite %s not found, set balls_model\n", balls_model.string );
++		balls.model = NULL;
++		return;
++	}
++
++	balls.width = Q_max( 1.0f, balls.model->maxs[0] - balls.model->mins[0] );
++
++	memset( balls.balls, 0, sizeof( balls.balls ));
++	balls.active = true;
++	balls.servercount = cl.servercount;
++	balls.spawned = balls.hits = balls.shots = 0;
++	balls.reaction = 0.0;
++	balls.start = host.realtime;
++
++	if( Cmd_Argc() > 1 )
++		Cvar_SetValue( balls_total.name, bound( 1, Q_atoi( Cmd_Argv( 1 )), 500 ));
++
++	CL_CenterPrint( "Ban trung bong de bat dau", clgame.scrInfo.iHeight * 0.7f );
++}
++
++static void CL_BallsStop_f( void )
++{
++	if( balls.active && balls.shots )
++		CL_Balls_Result();
++
++	CL_Balls_Stop();
++}
++
++void CL_FXBalls_Init( void )
++{
++	Cvar_RegisterVariable( &balls_count );
++	Cvar_RegisterVariable( &balls_total );
++	Cvar_RegisterVariable( &balls_size );
++	Cvar_RegisterVariable( &balls_distance );
++	Cvar_RegisterVariable( &balls_move );
++	Cvar_RegisterVariable( &balls_color );
++	Cvar_RegisterVariable( &balls_model );
++
++	Cmd_AddCommand( "balls_start", CL_BallsStart_f, "start aim training with balls, optionally number of balls" );
++	Cmd_AddCommand( "balls_stop", CL_BallsStop_f, "stop aim training with balls" );
++}
 diff --git a/engine/client/cl_fxbuy.c b/engine/client/cl_fxbuy.c
 new file mode 100644
 index 0000000..6f361a4
@@ -2320,10 +2738,10 @@ index 0000000..cf7e5e3
 +}
 diff --git a/engine/client/cl_fxmenu.c b/engine/client/cl_fxmenu.c
 new file mode 100644
-index 0000000..19ac4a6
+index 0000000..b410777
 --- /dev/null
 +++ b/engine/client/cl_fxmenu.c
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,335 @@
 +/*
 +cl_fxmenu.c - touch menu for the extra settings of this build
 +
@@ -2428,7 +2846,6 @@ index 0000000..19ac4a6
 +	{ "Hien FPS va mang", "net_graph", "0 1", NULL },
 +	{ "Do net texture", "r_sharpness", "0 0.5 1 1.5", NULL },
 +	{ "Do hoa clean muot", NULL, NULL, "gfx_preset clean" },
-+	{ "Camera ngoi nhanh", "cl_duckview", "1 2 0.5 0", NULL },
 +	{ "Troi sang toi", "cl_daylight", "0.6 0.8 1 1.3 1.6", NULL },
 +} },
 +{ "TAM NGAM", {
@@ -2469,6 +2886,26 @@ index 0000000..19ac4a6
 +	{ "Xoa nut XEM", NULL, NULL, "inspect_button off" },
 +	{ "Tap phan xa (10 lan)", NULL, NULL, "fx_menu 0;reflex_start" },
 +	{ "Dung tap phan xa", NULL, NULL, "reflex_stop" },
++} },
++{ "TAM DAI", {
++	{ "Do dai (dai)", "xhair_size", "4 8 12 20 30 50 80 100", NULL },
++	{ "Khoang ho (rong)", "xhair_gap", "-10 -5 0 5 10 20 40 80", NULL },
++	{ "Do day (day)", "xhair_thick", "0 1 2 4 6 10 15 25", NULL },
++	{ "Vien den", "xhair_pad", "0 1 2 3", NULL },
++	{ "Cham giua", "xhair_dot", "0 1", NULL },
++	{ "Chu T", "xhair_t", "0 1", NULL },
++	{ "Mau tam co san", NULL, NULL, "xhair_preset next;fx_menu 10" },
++	{ "Doi mau", NULL, NULL, "xhair_nextcolor;fx_menu 10" },
++	{ "Xem ma tam", NULL, NULL, "toggleconsole;xhair_code" },
++} },
++{ "TAP BALLS", {
++	{ "Bat dau tap bong", NULL, NULL, "fx_menu 0;balls_start" },
++	{ "Dung", NULL, NULL, "balls_stop" },
++	{ "So bong cung luc", "balls_count", "1 3 5 8 12", NULL },
++	{ "Tong so bong", "balls_total", "10 20 30 50 100", NULL },
++	{ "Co bong", "balls_size", "4 6 10 14 20", NULL },
++	{ "Khoang cach", "balls_distance", "150 300 500 800 1200", NULL },
++	{ "Bong bay", "balls_move", "0 1", NULL },
 +} },
 +};
 +
@@ -4916,7 +5353,7 @@ index 7422042..50f5b37 100644
  #ifdef _DEBUG
  	Cvar_RegisterVariable( &cl_showents );
 diff --git a/engine/client/cl_view.c b/engine/client/cl_view.c
-index b428096..ab519ad 100644
+index b428096..0d6fd87 100644
 --- a/engine/client/cl_view.c
 +++ b/engine/client/cl_view.c
 @@ -22,6 +22,12 @@ GNU General Public License for more details.
@@ -4932,126 +5369,7 @@ index b428096..ab519ad 100644
  /*
  ===============
  V_CalcViewRect
-@@ -83,6 +89,118 @@ static void V_CalcViewRect( void )
- 
- }
- 
-+/*
-+===============
-+V_SmoothDuck
-+
-+Makes crouching look faster and hides jumps of the camera. Only what is drawn
-+changes, movement and hitboxes are the same as on the server.
-+
-+Going down: the eyes move to the crouched height several times faster than in the
-+original game (0.4 s). Standing up: the original game moves the player up at once,
-+here the camera follows with a short delay.
-+===============
-+*/
-+static CVAR_DEFINE_AUTO( cl_duckview, "1", FCVAR_ARCHIVE, "faster looking crouch, 0 - off, 1 - fast, 2 - faster" );
-+
-+#define DUCK_EYE_DROP 23.0f // difference of eye height between standing and crouching
-+
-+void CL_DuckView_Init( void )
-+{
-+	Cvar_RegisterVariable( &cl_duckview );
-+}
-+
-+static void V_SmoothDuck( ref_viewpass_t *rvp )
-+{
-+	static float last_raw, last_height, smooth_z, start_z;
-+	static double until;
-+	static int mode; // 0 - none, 1 - going down, 2 - smoothing
-+	static qboolean valid;
-+
-+	const float raw = rvp->vieworigin[2];
-+	const float height = cl.viewheight[2];
-+	const float value = bound( 0.0f, cl_duckview.value, 3.0f );
-+	float shown = raw;
-+
-+	if( value <= 0.0f || cls.state != ca_active || cl.background )
-+	{
-+		valid = false;
-+		return;
-+	}
-+
-+	if( !valid || fabsf( raw - last_raw ) > 48.0f )
-+	{
-+		// first frame, teleport or a fall
-+		valid = true;
-+		mode = 0;
-+		last_raw = smooth_z = raw;
-+		last_height = height;
-+		return;
-+	}
-+
-+	const float change = height - last_height;
-+	const float speed = 1.0f + value * 2.0f; // 1 is 3 times faster than the original game
-+
-+	if( mode == 0 )
-+	{
-+		if( change < -0.01f )
-+		{
-+			mode = 1;
-+			start_z = last_raw;
-+			until = host.realtime + 0.6;
-+		}
-+		else if( change > 0.01f || raw - last_raw > 6.0f )
-+		{
-+			mode = 2;
-+			smooth_z = last_raw;
-+			until = host.realtime + 0.2;
-+		}
-+	}
-+
-+	if( mode == 1 )
-+	{
-+		const float done = bound( 0.0f, ( start_z - raw ) / DUCK_EYE_DROP, 1.0f );
-+
-+		if( raw > start_z + 1.0f || host.realtime > until )
-+		{
-+			// stood up or took too long
-+			mode = 0;
-+		}
-+		else
-+		{
-+			shown = start_z - DUCK_EYE_DROP * bound( 0.0f, done * speed, 1.0f );
-+
-+			// the real height has reached the end
-+			if( done >= 0.98f && fabsf( change ) < 0.01f )
-+				mode = 0;
-+		}
-+	}
-+	else if( mode == 2 )
-+	{
-+		if( host.realtime > until && fabsf( change ) < 0.01f )
-+		{
-+			mode = 0;
-+		}
-+		else
-+		{
-+			smooth_z += ( raw - smooth_z ) * ( 1.0f - exp( -host.frametime / 0.045 ));
-+			shown = smooth_z;
-+		}
-+	}
-+
-+	last_raw = raw;
-+	last_height = height;
-+
-+	const float delta = shown - raw;
-+
-+	if( delta != 0.0f )
-+	{
-+		rvp->vieworigin[2] += delta;
-+		clgame.viewent.origin[2] += delta;
-+		clgame.viewent.curstate.origin[2] += delta;
-+	}
-+}
-+
- /*
- ===============
- V_SetupViewModel
-@@ -306,6 +424,10 @@ static void V_GetRefParams( ref_params_t *fd, ref_viewpass_t *rvp )
+@@ -306,6 +312,10 @@ static void V_GetRefParams( ref_params_t *fd, ref_viewpass_t *rvp )
  	// calc FOV
  	rvp->fov_x = bound( 10.0f, cl.local.scr_fov, 150.0f ); // this is a final fov value
  
@@ -5062,7 +5380,7 @@ index b428096..ab519ad 100644
  	// first we need to compute FOV and other things that needs for frustum properly work
  	rvp->fov_y = V_CalcFov( &rvp->fov_x, clgame.viewport[2], clgame.viewport[3] );
  
-@@ -380,6 +502,31 @@ static void V_ApplyRefUnderwater( ref_viewpass_t *rvp )
+@@ -380,6 +390,31 @@ static void V_ApplyRefUnderwater( ref_viewpass_t *rvp )
  
  }
  
@@ -5094,7 +5412,7 @@ index b428096..ab519ad 100644
  /*
  ==================
  V_RenderView
-@@ -422,7 +569,30 @@ void V_RenderView( void )
+@@ -422,7 +457,27 @@ void V_RenderView( void )
  			ref.dllFuncs.R_ClearScreen();
  		}
  
@@ -5109,9 +5427,6 @@ index b428096..ab519ad 100644
 +		if( CL_FX_PracticeCamera( &rvp ))
 +			clgame.viewent.model = NULL; // no weapon while watching a grenade
 +
-+		if( viewnum == 0 )
-+			V_SmoothDuck( &rvp );
-+
 +		// chosen skin is used only for drawing
 +		if( clgame.viewent.model )
 +			clgame.viewent.model = CL_FXSkin_Model( clgame.viewent.model );
@@ -5125,7 +5440,7 @@ index b428096..ab519ad 100644
  		S_UpdateFrame( &rvp );
  		viewnum++;
  
-@@ -558,6 +728,17 @@ void V_PostRender( void )
+@@ -558,6 +613,17 @@ void V_PostRender( void )
  		SCR_RSpeeds();
  		SCR_NetSpeeds();
  		SCR_DrawPos();
@@ -5143,7 +5458,7 @@ index b428096..ab519ad 100644
  		SCR_DrawEnts();
  		SCR_DrawNetGraph();
  		SCR_DrawUserCmd();
-@@ -573,6 +754,7 @@ void V_PostRender( void )
+@@ -573,6 +639,7 @@ void V_PostRender( void )
  		Con_DrawConsole();
  		Con_DrawDebug(); // must be last
  		Touch_Draw();
@@ -5152,7 +5467,7 @@ index b428096..ab519ad 100644
  		Platform_DrawCursor();
  
 diff --git a/engine/client/client.h b/engine/client/client.h
-index ecb69a1..73f38b0 100644
+index ecb69a1..098bb51 100644
 --- a/engine/client/client.h
 +++ b/engine/client/client.h
 @@ -716,6 +716,11 @@ extern convar_t	cl_clockreset;
@@ -5167,7 +5482,7 @@ index ecb69a1..73f38b0 100644
  extern convar_t hud_scale_minimal_width;
  extern convar_t	r_showtextures;
  extern convar_t	r_showtextures_zoom;
-@@ -980,6 +985,91 @@ void SCR_NetSpeeds( void );
+@@ -980,6 +985,93 @@ void SCR_NetSpeeds( void );
  void SCR_RSpeeds( void );
  void SCR_DrawFPS( int height );
  void SCR_DrawPos( void );
@@ -5254,7 +5569,9 @@ index ecb69a1..73f38b0 100644
 +void SCR_DrawCircleCross( void );
 +void SCR_DrawHitGlow( void );
 +void CL_HitGlow_Init( void );
-+void CL_DuckView_Init( void );
++void CL_FXBalls_Init( void );
++void CL_FXBalls_Frame( void );
++void CL_FXBalls_Shot( const float *start, const float *end );
 +void CL_HitGlow_Shot( const float *start, const float *end );
  void SCR_DrawEnts( void );
  void SCR_DrawUserCmd( void );
