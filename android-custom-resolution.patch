@@ -2750,10 +2750,10 @@ index 0000000..cf7e5e3
 +}
 diff --git a/engine/client/cl_fxmenu.c b/engine/client/cl_fxmenu.c
 new file mode 100644
-index 0000000..03020eb
+index 0000000..20b4092
 --- /dev/null
 +++ b/engine/client/cl_fxmenu.c
-@@ -0,0 +1,336 @@
+@@ -0,0 +1,337 @@
 +/*
 +cl_fxmenu.c - touch menu for the extra settings of this build
 +
@@ -2858,6 +2858,7 @@ index 0000000..03020eb
 +	{ "Hien FPS va mang", "net_graph", "0 1", NULL },
 +	{ "Do net texture", "r_sharpness", "0 0.5 1 1.5", NULL },
 +	{ "Do hoa clean muot", NULL, NULL, "gfx_preset clean" },
++	{ "Net theo do giai", "r_resauto", "1 0", NULL },
 +	{ "Troi sang toi", "cl_daylight", "0.6 0.8 1 1.3 1.6", NULL },
 +} },
 +{ "TAM NGAM", {
@@ -3092,10 +3093,10 @@ index 0000000..03020eb
 +}
 diff --git a/engine/client/cl_fxperf.c b/engine/client/cl_fxperf.c
 new file mode 100644
-index 0000000..836fba1
+index 0000000..a29b506
 --- /dev/null
 +++ b/engine/client/cl_fxperf.c
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,184 @@
 +/*
 +cl_fxperf.c - FPS boost switch and automatic FPS limit for high ping
 +
@@ -3114,6 +3115,7 @@ index 0000000..836fba1
 +#include "client.h"
 +
 +static CVAR_DEFINE_AUTO( cl_fpsauto, "0", FCVAR_ARCHIVE, "online: lower FPS limit when ping is high, so no frames are lost" );
++static CVAR_DEFINE_AUTO( r_resauto, "1", FCVAR_ARCHIVE, "lower texture detail when render resolution is lowered, 0 - off" );
 +static CVAR_DEFINE_AUTO( fps_boost_saved, "", FCVAR_ARCHIVE, "settings to restore when fps_boost is turned off" );
 +
 +// all of them are applied without restart, only visual details
@@ -3155,6 +3157,63 @@ index 0000000..836fba1
 +	}
 +
 +	return limit;
++}
++
++/*
++==================
++CL_FXPerf_ResolutionChanged
++
++less pixels on screen need less texture detail, so the lower the resolution
++the smaller the textures, it saves video memory and bandwidth.
++Textures are resampled when they are loaded, so the change is visible
++after the next map or video restart
++==================
++*/
++void CL_FXPerf_ResolutionChanged( int width, int height, int native_width, int native_height )
++{
++	if( !r_resauto.value || width <= 0 || height <= 0 || native_width <= 0 || native_height <= 0 )
++		return;
++
++	// the first call is the start of the game, settings saved by the player stay
++	static int last_width, last_height;
++	const qboolean first = last_width == 0;
++
++	if( width == last_width && height == last_height )
++		return;
++
++	last_width = width;
++	last_height = height;
++
++	if( first )
++		return;
++
++	// width of the landscape screen is the long side
++	const float scale = (float)Q_max( width, height ) / Q_max( native_width, native_height );
++	int picmip = 0, anisotropy = 8;
++
++	if( scale < 0.45f )
++	{
++		picmip = 3;
++		anisotropy = 0;
++	}
++	else if( scale < 0.65f )
++	{
++		picmip = 2;
++		anisotropy = 2;
++	}
++	else if( scale < 0.85f )
++	{
++		picmip = 1;
++		anisotropy = 4;
++	}
++
++	if( Cvar_FindVar( "r_picmip" ))
++		Cvar_SetValue( "r_picmip", picmip );
++
++	if( Cvar_FindVar( "gl_anisotropy" ))
++		Cvar_SetValue( "gl_anisotropy", anisotropy );
++
++	Con_Printf( "render resolution %ix%i (%.0f%%): texture detail level %i\n", width, height, scale * 100.0f, picmip );
 +}
 +
 +static void CL_FPSBoost_f( void )
@@ -3218,6 +3277,7 @@ index 0000000..836fba1
 +void CL_FXPerf_Init( void )
 +{
 +	Cvar_RegisterVariable( &cl_fpsauto );
++	Cvar_RegisterVariable( &r_resauto );
 +	Cvar_RegisterVariable( &fps_boost_saved );
 +	Cmd_AddRestrictedCommand( "fps_boost", CL_FPSBoost_f, "turn FPS boost on or off, old settings are restored" );
 +}
@@ -5602,7 +5662,7 @@ index b428096..5f0def1 100644
  		Platform_DrawCursor();
  
 diff --git a/engine/client/client.h b/engine/client/client.h
-index ecb69a1..e56ec55 100644
+index ecb69a1..9a1f2c2 100644
 --- a/engine/client/client.h
 +++ b/engine/client/client.h
 @@ -716,6 +716,11 @@ extern convar_t	cl_clockreset;
@@ -5617,7 +5677,7 @@ index ecb69a1..e56ec55 100644
  extern convar_t hud_scale_minimal_width;
  extern convar_t	r_showtextures;
  extern convar_t	r_showtextures_zoom;
-@@ -980,6 +985,95 @@ void SCR_NetSpeeds( void );
+@@ -980,6 +985,96 @@ void SCR_NetSpeeds( void );
  void SCR_RSpeeds( void );
  void SCR_DrawFPS( int height );
  void SCR_DrawPos( void );
@@ -5675,6 +5735,7 @@ index ecb69a1..e56ec55 100644
 +// cl_fxperf.c
 +//
 +void CL_FXPerf_Init( void );
++void CL_FXPerf_ResolutionChanged( int width, int height, int native_width, int native_height );
 +
 +//
 +// cl_fxcross.c
@@ -6002,7 +6063,7 @@ index 1b7054d..19f402e 100644
  			Cvar_DirectSet( &vid_maximized, "0" );
  			VID_RestoreScreenResolution( (window_mode_t)vid_fullscreen.value );
 diff --git a/engine/platform/sdl2/vid_sdl2.c b/engine/platform/sdl2/vid_sdl2.c
-index bae3b22..f7e6a94 100644
+index bae3b22..28ba006 100644
 --- a/engine/platform/sdl2/vid_sdl2.c
 +++ b/engine/platform/sdl2/vid_sdl2.c
 @@ -264,7 +264,15 @@ static void R_InitVideoModes( void )
@@ -6066,7 +6127,7 @@ index bae3b22..f7e6a94 100644
  #if XASH_SAILFISH
  	Sailfish_KeepWindowSize( &width, &height, &render_w, &render_h );
  #endif
-@@ -1005,6 +1043,18 @@ rserr_t R_ChangeDisplaySettings( int width, int height, window_mode_t window_mod
+@@ -1005,6 +1043,24 @@ rserr_t R_ChangeDisplaySettings( int width, int height, window_mode_t window_mod
  	if( err != rserr_ok )
  		return err;
  
@@ -6079,6 +6140,12 @@ index bae3b22..f7e6a94 100644
 +
 +		SDL_GetWindowSize( host.hWnd, &w, &h );
 +		VID_SaveWindowSize( w, h );
++
++		// lower resolution, lower texture detail
++		SDL_DisplayMode native;
++
++		if( SDL_GetDesktopDisplayMode( 0, &native ) == 0 )
++			CL_FXPerf_ResolutionChanged( width, height, native.w, native.h );
 +	}
 +#endif // XASH_ANDROID
 +
