@@ -1431,10 +1431,10 @@ index 0000000..46194ff
 +}
 diff --git a/engine/client/cl_fxbuy.c b/engine/client/cl_fxbuy.c
 new file mode 100644
-index 0000000..6f361a4
+index 0000000..f08cbe1
 --- /dev/null
 +++ b/engine/client/cl_fxbuy.c
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,344 @@
 +/*
 +cl_fxbuy.c - buy menu in the style of CS2
 +
@@ -1696,8 +1696,11 @@ index 0000000..6f361a4
 +	if( !CL_Buy_Available( ))
 +	{
 +		buy.open = false;
++		CL_FXMenu_Cursor( 2, false );
 +		return;
 +	}
++
++	CL_FXMenu_Cursor( 2, buy.open );
 +
 +	if( cls.key_dest != key_game )
 +		return;
@@ -2750,10 +2753,10 @@ index 0000000..cf7e5e3
 +}
 diff --git a/engine/client/cl_fxmenu.c b/engine/client/cl_fxmenu.c
 new file mode 100644
-index 0000000..20b4092
+index 0000000..b337b8f
 --- /dev/null
 +++ b/engine/client/cl_fxmenu.c
-@@ -0,0 +1,337 @@
+@@ -0,0 +1,384 @@
 +/*
 +cl_fxmenu.c - touch menu for the extra settings of this build
 +
@@ -2796,6 +2799,8 @@ index 0000000..20b4092
 +{
 +{ "TAP NEM", {
 +	{ "Du luu dan", "sv_practice_nades", "0 1", NULL },
++	{ "Kill bot hoi mau dan", "sv_practice_refill", "0 1", NULL },
++	{ "Chi tinh headshot", "sv_practice_headshot", "0 1", NULL },
 +	{ "Duong du doan", "cl_nadepreview", "0 1", NULL },
 +	{ "Duong bom bay", "sv_practice_nade_trail", "0 1", NULL },
 +	{ "Camera theo bom", "sv_practice_nade_follow", "0 1", NULL },
@@ -2924,6 +2929,46 @@ index 0000000..20b4092
 +};
 +
 +static int menu_page = -1; // closed
++static CVAR_DEFINE_AUTO( fx_menu_mouse, "1", FCVAR_ARCHIVE, "show the mouse cursor while fx_menu and the buy menu are open" );
++
++/*
++==================
++CL_FXMenu_Cursor
++
++menus are made of touch buttons, touch emulation lets a mouse press them
++and keeps the cursor visible. It is switched on while any menu is open
++and the previous state comes back after that
++==================
++*/
++void CL_FXMenu_Cursor( int who, qboolean open )
++{
++	static int users;
++	static float saved;
++	convar_t *emulate = Cvar_FindVar( "_touch_emulate" );
++	const int before = users;
++
++	if( !emulate )
++		return;
++
++	if( open && fx_menu_mouse.value )
++		SetBits( users, BIT( who ));
++	else
++		ClearBits( users, BIT( who ));
++
++	if( !before && users )
++	{
++		saved = emulate->value;
++		Cvar_DirectSet( emulate, "1" );
++		Platform_SetCursorType( dc_arrow );
++		IN_ActivateMouse();
++	}
++	else if( before && !users )
++	{
++		Cvar_DirectSet( emulate, saved ? "1" : "0" );
++		Platform_SetCursorType( dc_none );
++		IN_ActivateMouse();
++	}
++}
 +
 +static void CL_FXMenu_Button( int id, const char *label, const char *command, float x, float y, float width )
 +{
@@ -2936,6 +2981,7 @@ index 0000000..20b4092
 +{
 +	Cbuf_AddText( "touch_removebutton \"fxm_*\"\n" );
 +	menu_page = page;
++	CL_FXMenu_Cursor( 1, page >= 0 );
 +
 +	if( page < 0 )
 +		return;
@@ -3057,6 +3103,9 @@ index 0000000..20b4092
 +
 +void SCR_DrawFXMenu( void )
 +{
++	// disconnect closes the menu below, so the cursor must follow it
++	CL_FXMenu_Cursor( 1, menu_page >= 0 && cls.state == ca_active );
++
 +	if( menu_page < 0 )
 +		return;
 +
@@ -3087,6 +3136,7 @@ index 0000000..20b4092
 +
 +void CL_FXMenu_Init( void )
 +{
++	Cvar_RegisterVariable( &fx_menu_mouse );
 +	Cmd_AddRestrictedCommand( "fx_menu", CL_FXMenu_f, "open or close the settings menu" );
 +	Cmd_AddRestrictedCommand( "fx_next", CL_FXMenu_Next_f, "used by fx_menu" );
 +	Cmd_AddRestrictedCommand( "fx_item", CL_FXMenu_Item_f, "used by fx_menu" );
@@ -5662,7 +5712,7 @@ index b428096..5f0def1 100644
  		Platform_DrawCursor();
  
 diff --git a/engine/client/client.h b/engine/client/client.h
-index ecb69a1..9a1f2c2 100644
+index ecb69a1..e693979 100644
 --- a/engine/client/client.h
 +++ b/engine/client/client.h
 @@ -716,6 +716,11 @@ extern convar_t	cl_clockreset;
@@ -5677,7 +5727,7 @@ index ecb69a1..9a1f2c2 100644
  extern convar_t hud_scale_minimal_width;
  extern convar_t	r_showtextures;
  extern convar_t	r_showtextures_zoom;
-@@ -980,6 +985,96 @@ void SCR_NetSpeeds( void );
+@@ -980,6 +985,97 @@ void SCR_NetSpeeds( void );
  void SCR_RSpeeds( void );
  void SCR_DrawFPS( int height );
  void SCR_DrawPos( void );
@@ -5706,6 +5756,7 @@ index ecb69a1..9a1f2c2 100644
 +// cl_fxmenu.c
 +//
 +void CL_FXMenu_Init( void );
++void CL_FXMenu_Cursor( int who, qboolean open );
 +void SCR_DrawFXMenu( void );
 +
 +//
@@ -5966,6 +6017,49 @@ index dc333c1..af2d189 100644
  	}
  #endif
  
+diff --git a/engine/common/mod_studio.c b/engine/common/mod_studio.c
+index b2f9b73..8a348e2 100644
+--- a/engine/common/mod_studio.c
++++ b/engine/common/mod_studio.c
+@@ -374,7 +374,9 @@ hull_t *Mod_HullForStudio( model_t *model, float frame, int sequence, vec3_t ang
+ 
+ 	*numhitboxes = 0; // assume error
+ 
+-	if( mod_studiocache.value )
++	const qboolean headshot = SV_Practice_HeadshotOnly( pEdict );
++
++	if( mod_studiocache.value && !headshot )
+ 	{
+ 		mstudiocache_t *bonecache = Mod_CheckStudioCache( model, frame, sequence, angles, origin, size, pcontroller, pblending );
+ 
+@@ -415,6 +417,18 @@ hull_t *Mod_HullForStudio( model_t *model, float frame, int sequence, vec3_t ang
+ 
+ 		studio_hull_hitgroup[i] = phitbox[i].group;
+ 
++		if( headshot && phitbox[i].group != 1 )
++		{
++			// a box with the max side behind the min one can't be hit
++			Mod_SetStudioHullPlane( j + 0, phitbox[i].bone, 0, -4096.0f, size );
++			Mod_SetStudioHullPlane( j + 1, phitbox[i].bone, 0, 4096.0f, size );
++			Mod_SetStudioHullPlane( j + 2, phitbox[i].bone, 1, -4096.0f, size );
++			Mod_SetStudioHullPlane( j + 3, phitbox[i].bone, 1, 4096.0f, size );
++			Mod_SetStudioHullPlane( j + 4, phitbox[i].bone, 2, -4096.0f, size );
++			Mod_SetStudioHullPlane( j + 5, phitbox[i].bone, 2, 4096.0f, size );
++			continue;
++		}
++
+ 		Mod_SetStudioHullPlane( j + 0, phitbox[i].bone, 0, phitbox[i].bbmax[0], size );
+ 		Mod_SetStudioHullPlane( j + 1, phitbox[i].bone, 0, phitbox[i].bbmin[0], size );
+ 		Mod_SetStudioHullPlane( j + 2, phitbox[i].bone, 1, phitbox[i].bbmax[1], size );
+@@ -426,7 +440,7 @@ hull_t *Mod_HullForStudio( model_t *model, float frame, int sequence, vec3_t ang
+ 	// tell trace code about hitbox count
+ 	*numhitboxes = (bSkipShield) ? (mod_studiohdr->numhitboxes - 1) : (mod_studiohdr->numhitboxes);
+ 
+-	if( mod_studiocache.value )
++	if( mod_studiocache.value && !headshot )
+ 		Mod_AddToStudioCache( frame, sequence, angles, origin, size, pcontroller, pblending, model, studio_hull, *numhitboxes );
+ 
+ 	return studio_hull;
 diff --git a/engine/platform/android/android.c b/engine/platform/android/android.c
 index 3ce0b70..1e4cc68 100644
 --- a/engine/platform/android/android.c
@@ -6153,7 +6247,7 @@ index bae3b22..28ba006 100644
  	SDL_GetWindowDisplayMode( host.hWnd, &display_mode );
  	refState.desktopBitsPixel = SDL_BITSPERPIXEL( display_mode.format );
 diff --git a/engine/server/server.h b/engine/server/server.h
-index d61e51b..d6729e4 100644
+index d61e51b..4622a57 100644
 --- a/engine/server/server.h
 +++ b/engine/server/server.h
 @@ -467,6 +467,9 @@ extern convar_t		sv_allow_testpacket;
@@ -6166,7 +6260,7 @@ index d61e51b..d6729e4 100644
  
  //===========================================================
  //
-@@ -742,4 +745,14 @@ static inline qboolean SV_CheckGroupTrace( const edict_t *e1, const edict_t *e2
+@@ -742,4 +745,15 @@ static inline qboolean SV_CheckGroupTrace( const edict_t *e1, const edict_t *e2
  	return true;
  }
  
@@ -6179,6 +6273,7 @@ index d61e51b..d6729e4 100644
 +void SV_Practice_PreCmd( const sv_client_t *cl );
 +void SV_Practice_PostCmd( const sv_client_t *cl );
 +qboolean SV_Practice_BotPinned( const sv_client_t *cl );
++qboolean SV_Practice_HeadshotOnly( const edict_t *e );
 +
  #endif//SERVER_H
 diff --git a/engine/server/sv_client.c b/engine/server/sv_client.c
@@ -6402,10 +6497,10 @@ index f146b9f..82869fc 100644
  	{
 diff --git a/engine/server/sv_practice.c b/engine/server/sv_practice.c
 new file mode 100644
-index 0000000..82888f3
+index 0000000..e4f45d9
 --- /dev/null
 +++ b/engine/server/sv_practice.c
-@@ -0,0 +1,819 @@
+@@ -0,0 +1,916 @@
 +/*
 +sv_practice.c - offline practice tools for the host of a listen server
 +
@@ -6433,6 +6528,8 @@ index 0000000..82888f3
 +
 +static CVAR_DEFINE_AUTO( sv_practice_nades, "0", 0, "practice: always have all grenades" );
 +static CVAR_DEFINE_AUTO( sv_practice_nade_trail, "0", 0, "practice: show the path of your thrown grenade" );
++static CVAR_DEFINE_AUTO( sv_practice_refill, "0", 0, "practice: killing a bot refills your health and ammo" );
++static CVAR_DEFINE_AUTO( sv_practice_headshot, "0", 0, "practice: only headshots hurt bots" );
 +static CVAR_DEFINE_AUTO( sv_practice_nade_follow, "0", 0, "practice: camera follows your thrown grenade" );
 +
 +static struct
@@ -6452,6 +6549,7 @@ index 0000000..82888f3
 +	double next_point;
 +	double still_since;
 +
++	double refill_at;       // when to refill after a kill, 0 - nothing to do
 +	int    health[MAX_CLIENTS]; // before the command of a player
 +	int    damage[MAX_CLIENTS]; // done by every player, for ranked mode
 +	int    vote[MAX_CLIENTS];   // for the next map
@@ -7054,6 +7152,82 @@ index 0000000..82888f3
 +/*
 +==============================================================================
 +
++REFILL AFTER A KILL
++
++The game library keeps the clip in its own memory, so the weapon is dropped
++and a new one is given. A new weapon always has a full clip
++
++==============================================================================
++*/
++static qboolean SV_Practice_IsGun( const char *name )
++{
++	static const char *const other[] = { "weapon_knife", "weapon_hegrenade", "weapon_flashbang", "weapon_smokegrenade", "weapon_c4" };
++
++	if( Q_strncmp( name, "weapon_", 7 ))
++		return false;
++
++	for( int i = 0; i < ARRAYSIZE( other ); i++ )
++	{
++		if( !Q_strcmp( name, other[i] ))
++			return false;
++	}
++
++	return true;
++}
++
++static void SV_Practice_Refill( edict_t *player )
++{
++	string classname = "";
++	const char *model = SV_GetString( player->v.weaponmodel );
++
++	// full health first, it works for every weapon
++	player->v.health = Q_max( player->v.health, Q_max( 100.0f, player->v.max_health ));
++
++	if( !model[0] )
++		return;
++
++	// find the weapon in hands
++	for( int i = svs.maxclients + 1; i < svgame.numEntities; i++ )
++	{
++		const edict_t *e = EDICT_NUM( i );
++
++		if( !SV_IsValidEdict( e ) || e->v.owner != player || Q_strcmp( SV_GetString( e->v.weaponmodel ), model ))
++			continue;
++
++		const char *name = SV_GetString( e->v.classname );
++
++		if( SV_Practice_IsGun( name ))
++		{
++			Q_strncpy( classname, name, sizeof( classname ));
++			break;
++		}
++	}
++
++	if( !classname[0] )
++		return;
++
++	svgame.globals->time = sv.time;
++	Cmd_TokenizeString( "drop" );
++	svgame.dllFuncs.pfnClientCommand( player );
++
++	// the game removes the dropped weapon by itself when its time comes
++	for( int i = svs.maxclients + 1; i < svgame.numEntities; i++ )
++	{
++		edict_t *e = EDICT_NUM( i );
++
++		if( SV_IsValidEdict( e ) && e->v.owner == player && !Q_strcmp( SV_GetString( e->v.classname ), "weaponbox" ))
++			e->v.nextthink = sv.time + 0.02f;
++	}
++
++	SV_Practice_GiveItem( player, classname );
++
++	Cmd_TokenizeString( classname );
++	svgame.dllFuncs.pfnClientCommand( player );
++}
++
++/*
++==============================================================================
++
 +HITS
 +
 +Bullets and knife do damage while the shooter command is running,
@@ -7103,6 +7277,8 @@ index 0000000..82888f3
 +			SV_Practice_ReflexVisible( other->edict, false );
 +			SV_Practice_ReflexResult( (int)(( sv.time - practice.reflex.since ) * 1000.0 ));
 +		}
++		if( damage > 0 && cl == host_cl && health <= 0 && sv_practice_refill.value && FBitSet( other->flags, FCL_FAKECLIENT ))
++			practice.refill_at = sv.time + 0.1;
 +#if !XASH_DEDICATED
 +		if( damage > 0 && cl == host_cl )
 +			CL_FX_Damage( damage, health <= 0 || other->edict->v.deadflag != DEAD_NO );
@@ -7210,6 +7386,14 @@ index 0000000..82888f3
 +		SV_Practice_GiveGrenades( host_cl->edict );
 +	}
 +
++	if( practice.refill_at && sv.time >= practice.refill_at )
++	{
++		practice.refill_at = 0.0;
++
++		if( sv_practice_refill.value && SV_Practice_Alive( host_cl->edict ))
++			SV_Practice_Refill( host_cl->edict );
++	}
++
 +	SV_Practice_TrackGrenade( host_cl );
 +	SV_Practice_ReflexFrame( host_cl );
 +}
@@ -7219,11 +7403,19 @@ index 0000000..82888f3
 +	Cvar_RegisterVariable( &sv_practice_nades );
 +	Cvar_RegisterVariable( &sv_practice_nade_trail );
 +	Cvar_RegisterVariable( &sv_practice_nade_follow );
++	Cvar_RegisterVariable( &sv_practice_refill );
++	Cvar_RegisterVariable( &sv_practice_headshot );
 +	Cmd_AddRestrictedCommand( "practice_noclip", SV_Practice_Noclip_f, "toggle noclip on your own server" );
 +	Cmd_AddRestrictedCommand( "bot_place", SV_Practice_BotPlace_f, "put a standing target bot where you aim" );
 +	Cmd_AddRestrictedCommand( "reflex_start", SV_Practice_ReflexStart_f, "reaction time training with a bot" );
 +	Cmd_AddRestrictedCommand( "reflex_stop", SV_Practice_ReflexStop, "stop reaction time training" );
 +	Cmd_AddRestrictedCommand( "bot_release", SV_Practice_BotRelease_f, "free placed bots" );
++}
++
++// only head hitbox of the bots can be hit, used while building hitbox hulls
++qboolean SV_Practice_HeadshotOnly( const edict_t *e )
++{
++	return sv_practice_headshot.value && SV_Active() && !Host_IsDedicated() && SV_IsValidEdict( e ) && FBitSet( e->v.flags, FL_FAKECLIENT );
 +}
 diff --git a/ref/gl/gl_image.c b/ref/gl/gl_image.c
 index d89c089..20249d3 100644
