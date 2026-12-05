@@ -2753,10 +2753,10 @@ index 0000000..cf7e5e3
 +}
 diff --git a/engine/client/cl_fxmenu.c b/engine/client/cl_fxmenu.c
 new file mode 100644
-index 0000000..b337b8f
+index 0000000..b947210
 --- /dev/null
 +++ b/engine/client/cl_fxmenu.c
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,385 @@
 +/*
 +cl_fxmenu.c - touch menu for the extra settings of this build
 +
@@ -2773,6 +2773,7 @@ index 0000000..b337b8f
 +
 +#include "common.h"
 +#include "client.h"
++#include "input.h"
 +#include "mobility_int.h"
 +
 +#define MENU_ITEMS  12 // two columns, last row is for navigation
@@ -6497,7 +6498,7 @@ index f146b9f..82869fc 100644
  	{
 diff --git a/engine/server/sv_practice.c b/engine/server/sv_practice.c
 new file mode 100644
-index 0000000..e4f45d9
+index 0000000..1558002
 --- /dev/null
 +++ b/engine/server/sv_practice.c
 @@ -0,0 +1,916 @@
@@ -7189,7 +7190,7 @@ index 0000000..e4f45d9
 +	// find the weapon in hands
 +	for( int i = svs.maxclients + 1; i < svgame.numEntities; i++ )
 +	{
-+		const edict_t *e = EDICT_NUM( i );
++		const edict_t *e = SV_EdictNum( i );
 +
 +		if( !SV_IsValidEdict( e ) || e->v.owner != player || Q_strcmp( SV_GetString( e->v.weaponmodel ), model ))
 +			continue;
@@ -7213,7 +7214,7 @@ index 0000000..e4f45d9
 +	// the game removes the dropped weapon by itself when its time comes
 +	for( int i = svs.maxclients + 1; i < svgame.numEntities; i++ )
 +	{
-+		edict_t *e = EDICT_NUM( i );
++		edict_t *e = SV_EdictNum( i );
 +
 +		if( SV_IsValidEdict( e ) && e->v.owner == player && !Q_strcmp( SV_GetString( e->v.classname ), "weaponbox" ))
 +			e->v.nextthink = sv.time + 0.02f;
