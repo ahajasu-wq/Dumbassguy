@@ -1778,10 +1778,10 @@ index 0000000..6f361a4
 +}
 diff --git a/engine/client/cl_fxcross.c b/engine/client/cl_fxcross.c
 new file mode 100644
-index 0000000..5b2efe2
+index 0000000..35eaa7f
 --- /dev/null
 +++ b/engine/client/cl_fxcross.c
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,384 @@
 +/*
 +cl_fxcross.c - extras for the enhanced crosshair of the game
 +
@@ -2100,7 +2100,18 @@ index 0000000..5b2efe2
 +		|| Q_strstr( weapon, "v_sg550" ) || Q_strstr( weapon, "v_g3sg1" ))
 +		return;
 +
-+	sscanf( Cvar_VariableString( "xhair_color" ), "%d %d %d %d", &r, &g, &b, &a );
++	// parsed again only when the color string changes
++	static char last[32];
++	static int parsed[4] = { 0, 255, 0, 255 };
++	const char *color = Cvar_VariableString( "xhair_color" );
++
++	if( Q_strncmp( last, color, sizeof( last )))
++	{
++		Q_strncpy( last, color, sizeof( last ));
++		sscanf( color, "%d %d %d %d", &parsed[0], &parsed[1], &parsed[2], &parsed[3] );
++	}
++
++	r = parsed[0]; g = parsed[1]; b = parsed[2]; a = parsed[3];
 +
 +	const int radius = Q_max( 3, (int)( refState.height * 0.012f * bound( 0.3f, cl_xhair_circle.value, 4.0f )));
 +	const int thick = Q_max( 1, refState.height / 360 );
@@ -4559,10 +4570,10 @@ index 0000000..528d3af
 +}
 diff --git a/engine/client/cl_fxskin.c b/engine/client/cl_fxskin.c
 new file mode 100644
-index 0000000..4d28a9a
+index 0000000..a697445
 --- /dev/null
 +++ b/engine/client/cl_fxskin.c
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,191 @@
 +/*
 +cl_fxskin.c - choose view model skin per weapon
 +Copyright (C) 2026 Xash3D FWGS contributors
@@ -4593,6 +4604,8 @@ index 0000000..4d28a9a
 +static struct
 +{
 +	string   key;
++	char     skins[256];
++	int      servercount;
 +	model_t *original;
 +	model_t *result;
 +} cache;
@@ -4675,22 +4688,32 @@ index 0000000..4d28a9a
 +	if( !original || original->type != mod_studio || !cl_skins.string[0] )
 +		return original;
 +
++	// called every frame, nothing to parse while choices and the model are the same
++	if( cache.servercount == cl.servercount && cache.original == original && cache.result && !Q_strcmp( cache.skins, cl_skins.string ))
++		return cache.result;
++
 +	if( !CL_Skin_WeaponName( original, weapon, sizeof( weapon )))
 +		return original;
 +
 +	const int slot = CL_Skin_Slot( weapon );
 +
 +	if( !slot )
++	{
++		cache.original = original;
++	cache.servercount = cl.servercount;
++		cache.result = original;
++		Q_strncpy( cache.skins, cl_skins.string, sizeof( cache.skins ));
 +		return original;
++	}
 +
 +	Q_snprintf( key, sizeof( key ), "%s/%i", original->name, slot );
 +
-+	if( cache.original == original && !Q_strcmp( cache.key, key ))
-+		return cache.result;
 +
 +	Q_snprintf( path, sizeof( path ), "skins/%i/v_%s.mdl", slot, weapon );
 +
 +	cache.original = original;
++	cache.servercount = cl.servercount;
++	Q_strncpy( cache.skins, cl_skins.string, sizeof( cache.skins ));
 +	Q_strncpy( cache.key, key, sizeof( cache.key ));
 +	cache.result = FS_FileExists( path, false ) ? Mod_ForName( path, false, false ) : NULL;
 +
@@ -4843,10 +4866,10 @@ index 0000000..2343625
 +}
 diff --git a/engine/client/cl_fxteam.c b/engine/client/cl_fxteam.c
 new file mode 100644
-index 0000000..11210b0
+index 0000000..62e4b2f
 --- /dev/null
 +++ b/engine/client/cl_fxteam.c
-@@ -0,0 +1,472 @@
+@@ -0,0 +1,482 @@
 +/*
 +cl_fxteam.c - team bar on top of the screen and tags above teammates
 +
@@ -5250,9 +5273,19 @@ index 0000000..11210b0
 +		// through walls there
 +		if( !SV_Active( ))
 +		{
-+			pmtrace_t tr = CL_TraceLine( eye, head, PM_WORLD_ONLY );
++			// a trace per teammate every frame is too much, 10 checks per second are enough
++			static double next_check[MAX_CLIENTS + 1];
++			static qboolean visible[MAX_CLIENTS + 1];
 +
-+			if( tr.fraction < 1.0f )
++			if( host.realtime >= next_check[i] || host.realtime + 1.0 < next_check[i] )
++			{
++				pmtrace_t tr = CL_TraceLine( eye, head, PM_WORLD_ONLY );
++
++				visible[i] = tr.fraction >= 1.0f;
++				next_check[i] = host.realtime + 0.1;
++			}
++
++			if( !visible[i] )
 +				continue;
 +		}
 +
@@ -5681,16 +5714,25 @@ index ecb69a1..e56ec55 100644
  void SCR_DrawUserCmd( void );
  
 diff --git a/engine/client/dll_int/cl_game.c b/engine/client/dll_int/cl_game.c
-index 495245d..71cef66 100644
+index 495245d..c11f786 100644
 --- a/engine/client/dll_int/cl_game.c
 +++ b/engine/client/dll_int/cl_game.c
-@@ -1522,8 +1522,41 @@ static void GAME_EXPORT pfnSPR_DrawAdditive( int frame, int x, int y, const wrec
+@@ -1522,8 +1522,50 @@ static void GAME_EXPORT pfnSPR_DrawAdditive( int frame, int x, int y, const wrec
  	pglBlendFunc( GL_ONE, GL_ONE );
  #endif
  
 +	// additive sprites are HUD icons and digits, brightness acts as opacity
 +	float alpha = CL_FXHud_Alpha();
 +	byte original[3];
++
++	if( alpha == 1.0f && !CL_FXHud_Bold( ))
++	{
++		// nothing to change, usual drawing
++		SPR_DrawGeneric( frame, x, y, -1, -1, prc );
++		ref.dllFuncs.GL_SetRenderMode( kRenderNormal );
++		return;
++	}
++
 +	int brightest = 1;
 +
 +	for( int i = 0; i < 3; i++ )
@@ -5726,7 +5768,7 @@ index 495245d..71cef66 100644
  #if 1 // REFTODO
  	ref.dllFuncs.GL_SetRenderMode( kRenderNormal );
  #else
-@@ -1635,7 +1668,7 @@ static void GAME_EXPORT CL_FillRGBA( int x, int y, int w, int h, int r, int g, i
+@@ -1635,7 +1677,7 @@ static void GAME_EXPORT CL_FillRGBA( int x, int y, int w, int h, int r, int g, i
  	r = bound( 0, r, 255 );
  	g = bound( 0, g, 255 );
  	b = bound( 0, b, 255 );
@@ -5735,7 +5777,7 @@ index 495245d..71cef66 100644
  
  	SPR_AdjustSize( &x_, &y_, &w_, &h_ );
  
-@@ -2563,6 +2596,7 @@ static void GAME_EXPORT CL_PlayerTrace( float *start, float *end, int traceFlags
+@@ -2563,6 +2605,7 @@ static void GAME_EXPORT CL_PlayerTrace( float *start, float *end, int traceFlags
  {
  	if( !tr ) return;
  	*tr = PM_PlayerTraceExt( clgame.pmove, start, end, traceFlags, clgame.pmove->numphysent, clgame.pmove->physents, ignore_pe, NULL );
@@ -5743,7 +5785,7 @@ index 495245d..71cef66 100644
  }
  
  /*
-@@ -3894,6 +3928,14 @@ static cl_enginefunc_t gEngfuncs =
+@@ -3894,6 +3937,14 @@ static cl_enginefunc_t gEngfuncs =
  	pfnFilteredClientCmd
  };
  
@@ -5758,7 +5800,7 @@ index 495245d..71cef66 100644
  void CL_UnloadProgs( void )
  {
  	if( !clgame.hInstance ) return;
-@@ -3920,6 +3962,12 @@ void CL_UnloadProgs( void )
+@@ -3920,6 +3971,12 @@ void CL_UnloadProgs( void )
  	Cvar_Unlink( FCVAR_CLIENTDLL );
  	Cmd_Unlink( CMD_CLIENTDLL );
  
@@ -5771,7 +5813,7 @@ index 495245d..71cef66 100644
  	COM_FreeLibrary( clgame.hInstance );
  	Mem_FreePool( &cls.mempool );
  	Mem_FreePool( &clgame.mempool );
-@@ -4171,6 +4219,12 @@ qboolean CL_LoadProgs( const char *name )
+@@ -4171,6 +4228,12 @@ qboolean CL_LoadProgs( const char *name )
  	// initialize game
  	clgame.dllFuncs.pfnInit();
  
