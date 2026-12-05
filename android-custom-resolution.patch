@@ -6498,10 +6498,10 @@ index f146b9f..82869fc 100644
  	{
 diff --git a/engine/server/sv_practice.c b/engine/server/sv_practice.c
 new file mode 100644
-index 0000000..1558002
+index 0000000..1761d08
 --- /dev/null
 +++ b/engine/server/sv_practice.c
-@@ -0,0 +1,916 @@
+@@ -0,0 +1,940 @@
 +/*
 +sv_practice.c - offline practice tools for the host of a listen server
 +
@@ -7176,6 +7176,29 @@ index 0000000..1558002
 +	return true;
 +}
 +
++// "models/p_ak47.mdl" and "ak47"
++static qboolean SV_Practice_ModelIsWeapon( const char *model, const char *weapon )
++{
++	char name[32];
++	const char *p = Q_strstr( model, "/p_" );
++
++	if( !p )
++		return false;
++
++	Q_strncpy( name, p + 3, sizeof( name ));
++
++	char *dot = Q_strchr( name, '.' );
++
++	if( dot )
++		*dot = 0;
++
++	// mp5navy is the only one named differently
++	if( !Q_strcmp( weapon, "mp5navy" ))
++		weapon = "mp5";
++
++	return !Q_strcmp( name, weapon );
++}
++
 +static void SV_Practice_Refill( edict_t *player )
 +{
 +	string classname = "";
@@ -7192,12 +7215,13 @@ index 0000000..1558002
 +	{
 +		const edict_t *e = SV_EdictNum( i );
 +
-+		if( !SV_IsValidEdict( e ) || e->v.owner != player || Q_strcmp( SV_GetString( e->v.weaponmodel ), model ))
++		if( !SV_IsValidEdict( e ) || e->v.owner != player )
 +			continue;
 +
 +		const char *name = SV_GetString( e->v.classname );
 +
-+		if( SV_Practice_IsGun( name ))
++		// weapon entity has no model of its own, p_ak47.mdl in hands is weapon_ak47
++		if( SV_Practice_IsGun( name ) && SV_Practice_ModelIsWeapon( model, name + 7 ))
 +		{
 +			Q_strncpy( classname, name, sizeof( classname ));
 +			break;
