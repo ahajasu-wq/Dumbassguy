@@ -188,10 +188,10 @@ index 0000000..a27de56
 +}
 diff --git a/engine/client/cl_cs2fx.c b/engine/client/cl_cs2fx.c
 new file mode 100644
-index 0000000..ed15fa8
+index 0000000..488563b
 --- /dev/null
 +++ b/engine/client/cl_cs2fx.c
-@@ -0,0 +1,805 @@
+@@ -0,0 +1,806 @@
 +/*
 +cl_cs2fx.c - optional kill banner, bullet tracers and recoil dot for CS-style games
 +
@@ -981,6 +981,7 @@ index 0000000..ed15fa8
 +	CL_FXInspect_Init();
 +	CL_FXSkin_Init();
 +	CL_HitGlow_Init();
++	CL_FXSpeed_Init();
 +	CL_FXBalls_Init();
 +	CL_FXServers_Init();
 +	Cvar_RegisterVariable( &r_saturation );
@@ -1777,7 +1778,7 @@ index 0000000..6f361a4
 +}
 diff --git a/engine/client/cl_fxcross.c b/engine/client/cl_fxcross.c
 new file mode 100644
-index 0000000..3c54608
+index 0000000..5b2efe2
 --- /dev/null
 +++ b/engine/client/cl_fxcross.c
 @@ -0,0 +1,373 @@
@@ -1881,7 +1882,7 @@ index 0000000..3c54608
 +	Cvar_SetValue( cl_xhair_circle.name, 0 ); // codes describe line crosshairs
 +
 +	for( int i = 0; i < ARRAYSIZE( fields ); i++ )
-+		Cvar_SetValue( fields[i], bound( -50.0f, value[i], 100.0f ));
++		Cvar_SetValue( fields[i], bound( -50.0f, value[i], 500.0f ));
 +
 +	const float *c = value + ARRAYSIZE( fields );
 +
@@ -2738,10 +2739,10 @@ index 0000000..cf7e5e3
 +}
 diff --git a/engine/client/cl_fxmenu.c b/engine/client/cl_fxmenu.c
 new file mode 100644
-index 0000000..b410777
+index 0000000..03020eb
 --- /dev/null
 +++ b/engine/client/cl_fxmenu.c
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,336 @@
 +/*
 +cl_fxmenu.c - touch menu for the extra settings of this build
 +
@@ -2878,6 +2879,7 @@ index 0000000..b410777
 +} },
 +{ "TIEN ICH", {
 +	{ "Vao nhanh server", NULL, NULL, "fx_menu 0;quickjoin" },
++	{ "Do toc do chay", "cl_speedmeter", "0 1 2", NULL },
 +	{ "Goc nhin FOV", "cl_viewfov", "90 95 100 80", NULL },
 +	{ "Tam tron", "cl_xhair_circle", "0 1 1.5 2", NULL },
 +	{ "Sang cho trung", "cl_hitglow", "1 0", NULL },
@@ -2888,7 +2890,7 @@ index 0000000..b410777
 +	{ "Dung tap phan xa", NULL, NULL, "reflex_stop" },
 +} },
 +{ "TAM DAI", {
-+	{ "Do dai (dai)", "xhair_size", "4 8 12 20 30 50 80 100", NULL },
++	{ "Do dai (dai)", "xhair_size", "4 12 30 60 100 150 250 350", NULL },
 +	{ "Khoang ho (rong)", "xhair_gap", "-10 -5 0 5 10 20 40 80", NULL },
 +	{ "Do day (day)", "xhair_thick", "0 1 2 4 6 10 15 25", NULL },
 +	{ "Vien den", "xhair_pad", "0 1 2 3", NULL },
@@ -4740,6 +4742,105 @@ index 0000000..4d28a9a
 +	Cvar_RegisterVariable( &cl_skins );
 +	Cmd_AddCommand( "vskin", CL_Skin_f, "choose view model skin: vskin <weapon> <slot>" );
 +}
+diff --git a/engine/client/cl_fxspeed.c b/engine/client/cl_fxspeed.c
+new file mode 100644
+index 0000000..2343625
+--- /dev/null
++++ b/engine/client/cl_fxspeed.c
+@@ -0,0 +1,93 @@
++/*
++cl_fxspeed.c - speed meter
++Copyright (C) 2026 Xash3D FWGS contributors
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++*/
++
++#include "common.h"
++#include "client.h"
++
++// Horizontal speed of the local player in units per second, taken from the predicted
++// velocity, so it works on any server. 250 is a knife, about 215 is a rifle.
++
++static CVAR_DEFINE_AUTO( cl_speedmeter, "0", FCVAR_ARCHIVE, "show running speed, 0 - off, 1 - number, 2 - number and bar" );
++
++static struct
++{
++	float  max;
++	double reset;
++} speed;
++
++static void CL_SpeedReset_f( void )
++{
++	speed.max = 0.0f;
++}
++
++void SCR_DrawSpeed( void )
++{
++	const int mode = bound( 0, (int)cl_speedmeter.value, 2 );
++
++	if( !mode || cls.state != ca_active || cl.background )
++		return;
++
++	// the longest speed keeps for a while after it was reached
++	const float now_speed = sqrtf( cl.simvel[0] * cl.simvel[0] + cl.simvel[1] * cl.simvel[1] );
++
++	if( now_speed >= speed.max )
++	{
++		speed.max = now_speed;
++		speed.reset = host.realtime + 3.0;
++	}
++	else if( host.realtime > speed.reset )
++	{
++		speed.max = now_speed;
++	}
++
++	char text[48];
++	rgba_t color = { 255, 255, 255, 255 };
++	int width, height;
++
++	// green when fast, orange at the usual speed, red when standing
++	if( now_speed > 260.0f )
++		Vector4Set( color, 80, 255, 120, 255 );
++	else if( now_speed > 100.0f )
++		Vector4Set( color, 255, 190, 60, 255 );
++	else
++		Vector4Set( color, 255, 255, 255, 220 );
++
++	Q_snprintf( text, sizeof( text ), "%i  (max %i)", (int)( now_speed + 0.5f ), (int)( speed.max + 0.5f ));
++	Con_DrawStringLen( text, &width, &height );
++
++	const int cx = refState.width / 2;
++	const int y = refState.height * 0.62f;
++
++	Con_DrawString( cx - width / 2, y, text, color );
++
++	if( mode >= 2 )
++	{
++		// bar up to 400 units per second, tick at 250
++		const float full = refState.width * 0.18f;
++		const float x0 = cx - full * 0.5f;
++		const float by = y + height + 4;
++		const float len = full * bound( 0.0f, now_speed / 400.0f, 1.0f );
++
++		ref.dllFuncs.FillRGBA( kRenderTransTexture, x0, by, full, 6, 0, 0, 0, 120 );
++		ref.dllFuncs.FillRGBA( kRenderTransTexture, x0, by, len, 6, color[0], color[1], color[2], 220 );
++		ref.dllFuncs.FillRGBA( kRenderTransTexture, x0 + full * 250.0f / 400.0f, by - 2, 2, 10, 255, 255, 255, 200 );
++	}
++}
++
++void CL_FXSpeed_Init( void )
++{
++	Cvar_RegisterVariable( &cl_speedmeter );
++	Cmd_AddCommand( "speed_reset", CL_SpeedReset_f, "reset the maximum speed of the speed meter" );
++}
 diff --git a/engine/client/cl_fxteam.c b/engine/client/cl_fxteam.c
 new file mode 100644
 index 0000000..11210b0
@@ -5353,7 +5454,7 @@ index 7422042..50f5b37 100644
  #ifdef _DEBUG
  	Cvar_RegisterVariable( &cl_showents );
 diff --git a/engine/client/cl_view.c b/engine/client/cl_view.c
-index b428096..0d6fd87 100644
+index b428096..5f0def1 100644
 --- a/engine/client/cl_view.c
 +++ b/engine/client/cl_view.c
 @@ -22,6 +22,12 @@ GNU General Public License for more details.
@@ -5440,7 +5541,7 @@ index b428096..0d6fd87 100644
  		S_UpdateFrame( &rvp );
  		viewnum++;
  
-@@ -558,6 +613,17 @@ void V_PostRender( void )
+@@ -558,6 +613,18 @@ void V_PostRender( void )
  		SCR_RSpeeds();
  		SCR_NetSpeeds();
  		SCR_DrawPos();
@@ -5453,12 +5554,13 @@ index b428096..0d6fd87 100644
 +		SCR_DrawTeamWarning();
 +		SCR_DrawCircleCross();
 +		SCR_DrawHitGlow();
++		SCR_DrawSpeed();
 +		SCR_DrawRankSummary();
 +		SCR_DrawFXMenu();
  		SCR_DrawEnts();
  		SCR_DrawNetGraph();
  		SCR_DrawUserCmd();
-@@ -573,6 +639,7 @@ void V_PostRender( void )
+@@ -573,6 +640,7 @@ void V_PostRender( void )
  		Con_DrawConsole();
  		Con_DrawDebug(); // must be last
  		Touch_Draw();
@@ -5467,7 +5569,7 @@ index b428096..0d6fd87 100644
  		Platform_DrawCursor();
  
 diff --git a/engine/client/client.h b/engine/client/client.h
-index ecb69a1..098bb51 100644
+index ecb69a1..e56ec55 100644
 --- a/engine/client/client.h
 +++ b/engine/client/client.h
 @@ -716,6 +716,11 @@ extern convar_t	cl_clockreset;
@@ -5482,7 +5584,7 @@ index ecb69a1..098bb51 100644
  extern convar_t hud_scale_minimal_width;
  extern convar_t	r_showtextures;
  extern convar_t	r_showtextures_zoom;
-@@ -980,6 +985,93 @@ void SCR_NetSpeeds( void );
+@@ -980,6 +985,95 @@ void SCR_NetSpeeds( void );
  void SCR_RSpeeds( void );
  void SCR_DrawFPS( int height );
  void SCR_DrawPos( void );
@@ -5569,6 +5671,8 @@ index ecb69a1..098bb51 100644
 +void SCR_DrawCircleCross( void );
 +void SCR_DrawHitGlow( void );
 +void CL_HitGlow_Init( void );
++void CL_FXSpeed_Init( void );
++void SCR_DrawSpeed( void );
 +void CL_FXBalls_Init( void );
 +void CL_FXBalls_Frame( void );
 +void CL_FXBalls_Shot( const float *start, const float *end );
