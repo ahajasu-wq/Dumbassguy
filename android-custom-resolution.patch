@@ -5964,6 +5964,64 @@ index ad53218..e617654 100644
  	if( Touch_ButtonPress( &touch.list_user, type, fingerID, x, y ))
  		return true;
  	if( type == event_motion )
+diff --git a/engine/client/input/input.c b/engine/client/input/input.c
+index 712a86e..bca502d 100644
+--- a/engine/client/input/input.c
++++ b/engine/client/input/input.c
+@@ -41,6 +41,7 @@ static struct inputstate_s
+ 
+ CVAR_DEFINE_AUTO( m_pitch, "0.022", FCVAR_ARCHIVE | FCVAR_FILTERABLE, "mouse pitch value" );
+ CVAR_DEFINE_AUTO( m_yaw, "0.022", FCVAR_ARCHIVE | FCVAR_FILTERABLE, "mouse yaw value" );
++CVAR_DEFINE_AUTO( strafe_scale, "25", FCVAR_ARCHIVE, "+strafe: sideways speed for every degree of turning the view would do" );
+ CVAR_DEFINE_AUTO( m_ignore, DEFAULT_M_IGNORE, FCVAR_ARCHIVE | FCVAR_FILTERABLE, "ignore mouse events" );
+ static CVAR_DEFINE_AUTO( look_filter, "0", FCVAR_ARCHIVE | FCVAR_FILTERABLE, "filter look events making it smoother" );
+ static CVAR_DEFINE_AUTO( m_rawinput, "1", FCVAR_ARCHIVE | FCVAR_FILTERABLE, "enable mouse raw input" );
+@@ -129,6 +130,7 @@ IN_StartupMouse
+ static void IN_StartupMouse( void )
+ {
+ 	Cvar_RegisterVariable( &m_ignore );
++	Cvar_RegisterVariable( &strafe_scale );
+ 
+ 	Cvar_RegisterVariable( &m_pitch );
+ 	Cvar_RegisterVariable( &m_yaw );
+@@ -634,6 +636,21 @@ void Test_CollectTouchInput( float *pitch, float *yaw, qboolean filter )
+ }
+ #endif
+ 
++static qboolean in_strafe_held;
++
++/*
++================
++IN_StrafeCommand
++
++called for every +/- command, +strafe and -strafe of the client are noticed
++================
++*/
++void IN_StrafeCommand( const char *name )
++{
++	if( !Q_strcmp( name, "+strafe" )) in_strafe_held = true;
++	else if( !Q_strcmp( name, "-strafe" )) in_strafe_held = false;
++}
++
+ /*
+ ================
+ IN_EngineAppendMove
+@@ -658,6 +675,15 @@ void IN_EngineAppendMove( float frametime, usercmd_t *cmd, qboolean active )
+ 
+ 		IN_JoyAppendMove( cmd, forward, side );
+ 
++		// +strafe: turning of the view becomes moving sideways, like the mouse does on PC
++		if( in_strafe_held && yaw )
++		{
++			const float limit = 400.0f;
++
++			cmd->sidemove = bound( -limit, cmd->sidemove - yaw * strafe_scale.value, limit );
++			yaw = 0.0f;
++		}
++
+ 		if( pitch || yaw )
+ 		{
+ 			cmd->viewangles[YAW]   += yaw * sensitivity;
 diff --git a/engine/client/parse/cl_parse.c b/engine/client/parse/cl_parse.c
 index 61de1f4..b0bff58 100644
 --- a/engine/client/parse/cl_parse.c
@@ -5980,6 +6038,33 @@ index 61de1f4..b0bff58 100644
  	if( clgame.msg[i].func )
  	{
  		clgame.msg[i].func( clgame.msg[i].name, iSize, pbuf );
+diff --git a/engine/common/cmd.c b/engine/common/cmd.c
+index d640a99..16b5c31 100644
+--- a/engine/common/cmd.c
++++ b/engine/common/cmd.c
+@@ -38,6 +38,9 @@ static qboolean cmd_currentCommandIsPrivileged;
+ static poolhandle_t cmd_pool;
+ 
+ static void Cmd_ExecuteStringWithPrivilegeCheck( const char *text, qboolean isPrivileged );
++#if !XASH_DEDICATED
++void IN_StrafeCommand( const char *name );
++#endif
+ 
+ /*
+ =============================================================================
+@@ -919,6 +922,12 @@ static void Cmd_ExecuteStringWithPrivilegeCheck( const char *text, qboolean isPr
+ 
+ 	if( !Cmd_Argc( )) return; // no tokens
+ 
++#if !XASH_DEDICATED
++	// the client's +strafe has no effect with touch or mouse look of the engine, so it is noticed here
++	if( cmd_argv[0][0] == '+' || cmd_argv[0][0] == '-' )
++		IN_StrafeCommand( cmd_argv[0] );
++#endif
++
+ 	BaseCmd_FindAll( cmd_argv[0], &cmd, &a, &cvar );
+ 
+ 	// check aliases
 diff --git a/engine/common/common.h b/engine/common/common.h
 index 965ccc3..d529ff5 100644
 --- a/engine/common/common.h
