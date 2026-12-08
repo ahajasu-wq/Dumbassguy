@@ -2753,10 +2753,10 @@ index 0000000..cf7e5e3
 +}
 diff --git a/engine/client/cl_fxmenu.c b/engine/client/cl_fxmenu.c
 new file mode 100644
-index 0000000..b947210
+index 0000000..2991a0d
 --- /dev/null
 +++ b/engine/client/cl_fxmenu.c
-@@ -0,0 +1,385 @@
+@@ -0,0 +1,396 @@
 +/*
 +cl_fxmenu.c - touch menu for the extra settings of this build
 +
@@ -2926,6 +2926,17 @@ index 0000000..b947210
 +	{ "Co bong", "balls_size", "4 6 10 14 20", NULL },
 +	{ "Khoang cach", "balls_distance", "150 300 500 800 1200", NULL },
 +	{ "Bong bay", "balls_move", "0 1", NULL },
++} },
++{ "PRE-AIM", {
++	{ "Bat dau (1 bot)", NULL, NULL, "fx_menu 0;preaim_start 1" },
++	{ "Bat dau (2 bot)", NULL, NULL, "fx_menu 0;preaim_start 2" },
++	{ "Bat dau (3 bot)", NULL, NULL, "fx_menu 0;preaim_start 3" },
++	{ "Dung", NULL, NULL, "preaim_stop" },
++	{ "Luu cho dung (ngam vao cho dich dung)", NULL, NULL, "fx_menu 0;preaim_add" },
++	{ "Luu cho xuat phat (cho ban dung)", NULL, NULL, "fx_menu 0;preaim_here" },
++	{ "Xoa cho vua luu", NULL, NULL, "preaim_undo" },
++	{ "Xoa het cua map nay", NULL, NULL, "preaim_clear" },
++	{ "Xem so cho da luu", NULL, NULL, "toggleconsole;preaim_list" },
 +} },
 +};
 +
@@ -6498,10 +6509,10 @@ index f146b9f..82869fc 100644
  	{
 diff --git a/engine/server/sv_practice.c b/engine/server/sv_practice.c
 new file mode 100644
-index 0000000..1761d08
+index 0000000..b1e2090
 --- /dev/null
 +++ b/engine/server/sv_practice.c
-@@ -0,0 +1,940 @@
+@@ -0,0 +1,1319 @@
 +/*
 +sv_practice.c - offline practice tools for the host of a listen server
 +
@@ -6899,6 +6910,377 @@ index 0000000..1761d08
 +{
 +	SV_Practice_ReflexStop();
 +	memset( practice.pin, 0, sizeof( practice.pin ));
++}
++
++
++/*
++==============================================================================
++
++PRE-AIM TRAINING
++
++You stand at a start place, bots wait at places where enemies like to appear.
++Kill them all and the next round starts: new places, you are back at the start.
++The places are saved for every map in preaim_<map>.txt
++
++==============================================================================
++*/
++#define PREAIM_MAX 48
++
++static struct
++{
++	int      spawncount;
++	int      count;
++	vec3_t   spots[PREAIM_MAX];
++	qboolean has_start;
++	vec3_t   start, start_angles;
++
++	qboolean on;
++	int      want;               // bots in one round
++	int      bots[MAX_CLIENTS];
++	qboolean killed[MAX_CLIENTS];
++	int      nbots;
++	qboolean active;             // a round is going
++	double   since;              // when the round started
++	double   next;               // when the next round starts
++	int      rounds;
++	double   total;
++	char     forcerespawn[16];   // to restore
++} preaim;
++
++static void SV_Preaim_Path( char *out, size_t size )
++{
++	Q_snprintf( out, size, "preaim_%s.txt", sv.name );
++}
++
++static void SV_Preaim_Save( void )
++{
++	char path[MAX_QPATH], text[PREAIM_MAX * 64 + 256];
++	int len = 0;
++
++	SV_Preaim_Path( path, sizeof( path ));
++
++	if( preaim.has_start )
++		len += Q_snprintf( text + len, sizeof( text ) - len, "start %g %g %g %g %g\n", preaim.start[0], preaim.start[1], preaim.start[2], preaim.start_angles[0], preaim.start_angles[1] );
++
++	for( int i = 0; i < preaim.count && len < (int)sizeof( text ) - 64; i++ )
++		len += Q_snprintf( text + len, sizeof( text ) - len, "spot %g %g %g\n", preaim.spots[i][0], preaim.spots[i][1], preaim.spots[i][2] );
++
++	FS_WriteFile( path, text, len );
++}
++
++static void SV_Preaim_Load( void )
++{
++	char path[MAX_QPATH], token[64];
++	fs_offset_t size = 0;
++
++	SV_Preaim_Path( path, sizeof( path ));
++
++	byte *data = FS_LoadFile( path, &size, false );
++
++	if( !data )
++		return;
++
++	char *pfile = (char *)data;
++
++	while(( pfile = COM_ParseFile( pfile, token, sizeof( token ))) != NULL )
++	{
++		float v[5];
++		int n = 0;
++
++		if( !Q_strcmp( token, "start" )) n = 5;
++		else if( !Q_strcmp( token, "spot" )) n = 3;
++		else continue;
++
++		for( int i = 0; i < n; i++ )
++		{
++			pfile = COM_ParseFile( pfile, token, sizeof( token ));
++			if( !pfile ) break;
++			v[i] = Q_atof( token );
++		}
++
++		if( !pfile )
++			break;
++
++		if( n == 5 )
++		{
++			VectorSet( preaim.start, v[0], v[1], v[2] );
++			VectorSet( preaim.start_angles, v[3], v[4], 0.0f );
++			preaim.has_start = true;
++		}
++		else if( preaim.count < PREAIM_MAX )
++		{
++			VectorSet( preaim.spots[preaim.count], v[0], v[1], v[2] );
++			preaim.count++;
++		}
++	}
++
++	Mem_Free( data );
++}
++
++static void SV_Preaim_Check( void )
++{
++	if( preaim.spawncount == svs.spawncount )
++		return;
++
++	memset( &preaim, 0, sizeof( preaim ));
++	preaim.spawncount = svs.spawncount;
++	SV_Preaim_Load();
++}
++
++static void SV_Preaim_Add_f( void )
++{
++	sv_client_t *host_cl = SV_Practice_Host();
++	vec3_t pos;
++
++	if( !host_cl )
++	{
++		Con_Printf( "preaim_add: only works on your own server\n" );
++		return;
++	}
++
++	SV_Preaim_Check();
++
++	if( preaim.count >= PREAIM_MAX )
++	{
++		Con_Printf( "preaim_add: too many places (%d)\n", PREAIM_MAX );
++		return;
++	}
++
++	if( !SV_Practice_AimPosition( host_cl->edict, pos ))
++	{
++		Con_Printf( "preaim_add: no room there, aim at the floor where a enemy would stand\n" );
++		return;
++	}
++
++	VectorCopy( pos, preaim.spots[preaim.count] );
++	preaim.count++;
++	SV_Preaim_Save();
++	Con_Printf( "preaim: place %d saved\n", preaim.count );
++}
++
++static void SV_Preaim_Here_f( void )
++{
++	sv_client_t *host_cl = SV_Practice_Host();
++
++	if( !host_cl )
++	{
++		Con_Printf( "preaim_here: only works on your own server\n" );
++		return;
++	}
++
++	SV_Preaim_Check();
++
++	VectorCopy( host_cl->edict->v.origin, preaim.start );
++	preaim.start_angles[0] = host_cl->edict->v.v_angle[0];
++	preaim.start_angles[1] = host_cl->edict->v.v_angle[1];
++	preaim.start_angles[2] = 0.0f;
++	preaim.has_start = true;
++	SV_Preaim_Save();
++	Con_Printf( "preaim: start place saved\n" );
++}
++
++static void SV_Preaim_Undo_f( void )
++{
++	SV_Preaim_Check();
++
++	if( preaim.count > 0 )
++		preaim.count--;
++
++	SV_Preaim_Save();
++	Con_Printf( "preaim: %d places left\n", preaim.count );
++}
++
++static void SV_Preaim_Clear_f( void )
++{
++	SV_Preaim_Check();
++	preaim.count = 0;
++	preaim.has_start = false;
++	SV_Preaim_Save();
++	Con_Printf( "preaim: all places of this map deleted\n" );
++}
++
++static void SV_Preaim_List_f( void )
++{
++	SV_Preaim_Check();
++	Con_Printf( "preaim: %d places, start place %s\n", preaim.count, preaim.has_start ? "saved" : "not set" );
++}
++
++static void SV_Preaim_ReleaseBots( void )
++{
++	for( int i = 0; i < preaim.nbots; i++ )
++		practice.pin[preaim.bots[i]].active = false;
++
++	preaim.nbots = 0;
++	preaim.active = false;
++}
++
++static void SV_Preaim_Stop_f( void )
++{
++	if( !preaim.on )
++		return;
++
++	SV_Preaim_ReleaseBots();
++	preaim.on = false;
++
++	convar_t *var = Cvar_FindVar( "mp_forcerespawn" );
++	if( var && preaim.forcerespawn[0] )
++		Cvar_DirectSet( var, preaim.forcerespawn );
++
++	Con_Printf( "preaim: stopped\n" );
++}
++
++static void SV_Preaim_Start_f( void )
++{
++	sv_client_t *host_cl = SV_Practice_Host();
++
++	if( !host_cl )
++	{
++		Con_Printf( "preaim_start: only works on your own server\n" );
++		return;
++	}
++
++	SV_Practice_CheckMap();
++	SV_Preaim_Check();
++
++	if( preaim.count < 1 )
++	{
++		Con_Printf( "preaim_start: no places on this map. Aim at where a enemy would stand and type preaim_add\n" );
++		return;
++	}
++
++	preaim.want = Cmd_Argc() > 1 ? Q_atoi( Cmd_Argv( 1 )) : 1;
++	preaim.want = bound( 1, preaim.want, 8 );
++
++	// dead bots come back by themselves, so the next round does not wait for a new game round
++	convar_t *var = Cvar_FindVar( "mp_forcerespawn" );
++
++	if( var && !preaim.on )
++	{
++		Q_strncpy( preaim.forcerespawn, var->string, sizeof( preaim.forcerespawn ));
++		Cvar_DirectSet( var, "1" );
++	}
++
++	SV_Preaim_ReleaseBots();
++	preaim.on = true;
++	preaim.rounds = 0;
++	preaim.total = 0.0;
++	preaim.next = sv.time + 0.5;
++	Con_Printf( "preaim: started, %d bot(s) per round. Have at least that many bots in the game\n", preaim.want );
++}
++
++static void SV_Preaim_Teleport( edict_t *e, const vec3_t origin )
++{
++	VectorCopy( origin, e->v.origin );
++	VectorClear( e->v.velocity );
++	SV_LinkEdict( e, false );
++}
++
++static void SV_Preaim_NewRound( sv_client_t *host_cl )
++{
++	int alive[MAX_CLIENTS], nalive = 0;
++
++	for( int i = 0; i < svs.maxclients && i < MAX_CLIENTS; i++ )
++	{
++		const sv_client_t *cl = &svs.clients[i];
++
++		if( cl->state == cs_spawned && FBitSet( cl->flags, FCL_FAKECLIENT ) && cl->edict && SV_Practice_Alive( cl->edict ))
++			alive[nalive++] = i;
++	}
++
++	if( nalive < 1 )
++	{
++		preaim.next = sv.time + 0.5;
++		return;
++	}
++
++	int n = Q_min( Q_min( preaim.want, nalive ), preaim.count );
++	int order[PREAIM_MAX];
++
++	for( int i = 0; i < preaim.count; i++ )
++		order[i] = i;
++
++	// random places, none twice
++	for( int i = 0; i < n; i++ )
++	{
++		const int j = COM_RandomLong( i, preaim.count - 1 );
++		const int t = order[i];
++		order[i] = order[j];
++		order[j] = t;
++	}
++
++	SV_Preaim_ReleaseBots();
++
++	if( preaim.has_start )
++	{
++		edict_t *me = host_cl->edict;
++
++		SV_Preaim_Teleport( me, preaim.start );
++		VectorCopy( preaim.start_angles, me->v.angles );
++		VectorCopy( preaim.start_angles, me->v.v_angle );
++		me->v.fixangle = 1;
++	}
++
++	for( int i = 0; i < n; i++ )
++	{
++		const int c = alive[i];
++
++		practice.pin[c].active = true;
++		VectorCopy( preaim.spots[order[i]], practice.pin[c].origin );
++		SV_Preaim_Teleport( svs.clients[c].edict, preaim.spots[order[i]] );
++
++		preaim.bots[preaim.nbots] = c;
++		preaim.killed[preaim.nbots] = false;
++		preaim.nbots++;
++	}
++
++	preaim.active = true;
++	preaim.since = sv.time;
++}
++
++static void SV_Preaim_Frame( sv_client_t *host_cl )
++{
++	if( !preaim.on )
++		return;
++
++	SV_Preaim_Check();
++
++	if( !preaim.on || !SV_Practice_Alive( host_cl->edict ))
++		return;
++
++	if( !preaim.active )
++	{
++		if( sv.time >= preaim.next )
++			SV_Preaim_NewRound( host_cl );
++		return;
++	}
++
++	// a bot counts as killed when it was seen dead or has gone
++	qboolean all = true;
++
++	for( int i = 0; i < preaim.nbots; i++ )
++	{
++		const sv_client_t *cl = &svs.clients[preaim.bots[i]];
++
++		if( cl->state != cs_spawned || !FBitSet( cl->flags, FCL_FAKECLIENT ) || !cl->edict || !SV_Practice_Alive( cl->edict ))
++			preaim.killed[i] = true;
++
++		if( !preaim.killed[i] )
++			all = false;
++	}
++
++	if( !all )
++		return;
++
++	const double took = sv.time - preaim.since;
++	char text[96];
++
++	preaim.rounds++;
++	preaim.total += took;
++	Q_snprintf( text, sizeof( text ), "Pre-aim: %.2f giay (trung binh %.2f)", took, preaim.total / preaim.rounds );
++	SV_Practice_Tell( 1, text );
++
++	SV_Preaim_ReleaseBots();
++	preaim.next = sv.time + 1.5;
 +}
 +
 +static void SV_Practice_Noclip_f( void )
@@ -7421,6 +7803,7 @@ index 0000000..1761d08
 +
 +	SV_Practice_TrackGrenade( host_cl );
 +	SV_Practice_ReflexFrame( host_cl );
++	SV_Preaim_Frame( host_cl );
 +}
 +
 +void SV_Practice_Init( void )
@@ -7435,6 +7818,13 @@ index 0000000..1761d08
 +	Cmd_AddRestrictedCommand( "reflex_start", SV_Practice_ReflexStart_f, "reaction time training with a bot" );
 +	Cmd_AddRestrictedCommand( "reflex_stop", SV_Practice_ReflexStop, "stop reaction time training" );
 +	Cmd_AddRestrictedCommand( "bot_release", SV_Practice_BotRelease_f, "free placed bots" );
++	Cmd_AddRestrictedCommand( "preaim_add", SV_Preaim_Add_f, "pre-aim: save the place where you aim as a place for a bot" );
++	Cmd_AddRestrictedCommand( "preaim_here", SV_Preaim_Here_f, "pre-aim: save where you stand as the start place" );
++	Cmd_AddRestrictedCommand( "preaim_undo", SV_Preaim_Undo_f, "pre-aim: delete the last saved place" );
++	Cmd_AddRestrictedCommand( "preaim_clear", SV_Preaim_Clear_f, "pre-aim: delete all places of this map" );
++	Cmd_AddRestrictedCommand( "preaim_list", SV_Preaim_List_f, "pre-aim: how many places are saved" );
++	Cmd_AddRestrictedCommand( "preaim_start", SV_Preaim_Start_f, "pre-aim: start training, argument - bots in a round" );
++	Cmd_AddRestrictedCommand( "preaim_stop", SV_Preaim_Stop_f, "pre-aim: stop training" );
 +}
 +
 +// only head hitbox of the bots can be hit, used while building hitbox hulls
@@ -7642,11 +8032,145 @@ index d89c089..20249d3 100644
  	}
  }
  
+diff --git a/ref/gl/gl_local.h b/ref/gl/gl_local.h
+index 1a9b439..d6244fa 100644
+--- a/ref/gl/gl_local.h
++++ b/ref/gl/gl_local.h
+@@ -778,6 +778,7 @@ extern convar_t	gl_texture_anisotropy;
+ extern convar_t	gl_extensions;
+ extern convar_t	gl_check_errors;
+ extern convar_t	gl_texture_lodbias;
++extern convar_t	gl_playermip;
+ extern convar_t	gl_texture_nearest;
+ extern convar_t	gl_lightmap_nearest;
+ extern convar_t	gl_fbo_nearest;
+diff --git a/ref/gl/gl_opengl.c b/ref/gl/gl_opengl.c
+index 9163182..e73bfec 100644
+--- a/ref/gl/gl_opengl.c
++++ b/ref/gl/gl_opengl.c
+@@ -1241,6 +1241,7 @@ static void GL_InitCommands( void )
+ 	gEngfuncs.Cvar_RegisterVariable( &r_traceglow );
+ 	gEngfuncs.Cvar_RegisterVariable( &r_studio_sort_textures );
+ 	gEngfuncs.Cvar_RegisterVariable( &r_studio_drawelements );
++	gEngfuncs.Cvar_RegisterVariable( &gl_playermip );
+ 	gEngfuncs.Cvar_RegisterVariable( &r_studio_builtin_renderer );
+ 	gEngfuncs.Cvar_RegisterVariable( &r_ripple );
+ 	gEngfuncs.Cvar_RegisterVariable( &r_ripple_updatetime );
 diff --git a/ref/gl/gl_studio.c b/ref/gl/gl_studio.c
-index 39873fb..2c52452 100644
+index 39873fb..f351a2e 100644
 --- a/ref/gl/gl_studio.c
 +++ b/ref/gl/gl_studio.c
-@@ -3319,6 +3319,39 @@ void R_RunViewmodelEvents( void )
+@@ -122,6 +122,7 @@ typedef struct
+ // studio-related cvars
+ CVAR_DEFINE_AUTO( r_studio_sort_textures, "0", FCVAR_GLCONFIG, "change draw order for additive meshes" );
+ CVAR_DEFINE_AUTO( r_studio_drawelements, "1", FCVAR_GLCONFIG, "use glDrawElements for studiomodels" );
++CVAR_DEFINE_AUTO( gl_playermip, "0", FCVAR_ARCHIVE, "less detailed textures of player models, every step halves the size (0 - off, GoldSrc compatible name)" );
+ CVAR_DEFINE_AUTO( r_studio_builtin_renderer, "0", 0, "use built-in studio model renderer instead of the one provided by client library (debugging)" );
+ static cvar_t			*cl_righthand = NULL;
+ 
+@@ -134,6 +135,7 @@ static mstudiomodel_t *m_pSubModel;
+ static mstudiobodyparts_t *m_pBodyPart;
+ static player_info_t *m_pPlayerInfo;
+ static studiohdr_t *m_pStudioHeader;
++static studiohdr_t *m_pPlayerHeader; // header of the player model that is drawn now, NULL - not a player
+ static float m_flGaitMovement;
+ static int g_nTopColor, g_nBottomColor;	// remap colors
+ static int g_nFaceFlags, g_nForceFaceFlags;
+@@ -1470,6 +1472,45 @@ static void R_LightStrength( int bone, vec3_t localpos, vec4_t light[MAX_LOCALLI
+ 	}
+ }
+ 
++/*
++===============
++R_StudioPlayerMip
++
++gl_playermip: the mipmap bias of the bound player texture, every step is one mipmap smaller.
++The bias is set on the texture, so it is only changed when the cvar changes
++===============
++*/
++static void R_StudioPlayerMip( int index )
++{
++	static struct
++	{
++		GLuint texnum;
++		float  bias;
++	} applied[MAX_TEXTURES];
++
++	if( index <= 0 || index >= MAX_TEXTURES || !GL_Support( GL_TEXTURE_LOD_BIAS ))
++		return;
++
++	const float want = bound( 0.0f, gl_playermip.value, 6.0f );
++	gl_texture_t *tex = R_GetTexture( index );
++
++	if( !tex || tex->numMips <= 1 || FBitSet( tex->flags, TF_NOMIPMAP ) || FBitSet( tex->flags, TF_DEPTHMAP ))
++		return;
++
++	// a new texture in the same slot starts again from 0
++	if( applied[index].texnum != tex->texnum )
++	{
++		applied[index].texnum = tex->texnum;
++		applied[index].bias = 0.0f;
++	}
++
++	if( applied[index].bias == want )
++		return;
++
++	pglTexParameterf( tex->target, GL_TEXTURE_LOD_BIAS_EXT, gl_texture_lodbias.value + want );
++	applied[index].bias = want;
++}
++
+ /*
+ ===============
+ R_StudioSetupSkin
+@@ -1492,7 +1533,14 @@ static void R_StudioSetupSkin( studiohdr_t *ptexturehdr, int index )
+ 
+ 	if( r_lightmap->value && !r_fullbright->value )
+ 		GL_Bind( XASH_TEXTURE0, tr.whiteTexture );
+-	else GL_Bind( XASH_TEXTURE0, ptexture[index].index );
++	else
++	{
++		GL_Bind( XASH_TEXTURE0, ptexture[index].index );
++
++		// gl_playermip: only the textures of the player model, not weapons or anything else
++		if( m_pPlayerHeader && m_pStudioHeader == m_pPlayerHeader )
++			R_StudioPlayerMip( ptexture[index].index );
++	}
+ }
+ 
+ /*
+@@ -2970,7 +3018,7 @@ R_StudioDrawPlayer
+ 
+ ===============
+ */
+-static int R_StudioDrawPlayer( int flags, entity_state_t *pplayer )
++static int R_StudioDrawPlayerInternal( int flags, entity_state_t *pplayer )
+ {
+ 	alight_t	lighting;
+ 	vec3_t	dir;
+@@ -2985,6 +3033,7 @@ static int R_StudioDrawPlayer( int flags, entity_state_t *pplayer )
+ 		return 0;
+ 
+ 	R_StudioSetHeader((studiohdr_t *)gEngfuncs.Mod_Extradata( mod_studio, RI.currentmodel ));
++	m_pPlayerHeader = m_pStudioHeader;
+ 
+ 	if( pplayer->gaitsequence )
+ 	{
+@@ -3104,6 +3153,14 @@ static int R_StudioDrawPlayer( int flags, entity_state_t *pplayer )
+ 	return 1;
+ }
+ 
++static int R_StudioDrawPlayer( int flags, entity_state_t *pplayer )
++{
++	int result = R_StudioDrawPlayerInternal( flags, pplayer );
++
++	m_pPlayerHeader = NULL;
++	return result;
++}
++
+ /*
+ ===============
+ R_StudioDrawModel
+@@ -3319,6 +3376,39 @@ void R_RunViewmodelEvents( void )
  R_DrawViewModel
  =================
  */
@@ -7686,7 +8210,7 @@ index 39873fb..2c52452 100644
  void R_DrawViewModel( void )
  {
  	cl_entity_t	*view = tr.viewent;
-@@ -3348,6 +3381,8 @@ void R_DrawViewModel( void )
+@@ -3348,6 +3438,8 @@ void R_DrawViewModel( void )
  	pglDepthRange( gldepthmin, gldepthmin + VIEWMODEL_DEPTH_RANGE * ( gldepthmax - gldepthmin ));
  	RI.currentmodel = RI.currententity->model;
  
@@ -7695,7 +8219,7 @@ index 39873fb..2c52452 100644
  	switch( RI.currententity->model->type )
  	{
  	case mod_alias:
-@@ -3361,6 +3396,13 @@ void R_DrawViewModel( void )
+@@ -3361,6 +3453,13 @@ void R_DrawViewModel( void )
  
  	// restore depth range
  	pglDepthRange( gldepthmin, gldepthmax );
