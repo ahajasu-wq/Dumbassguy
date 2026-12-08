@@ -5965,14 +5965,14 @@ index ad53218..e617654 100644
  		return true;
  	if( type == event_motion )
 diff --git a/engine/client/input/input.c b/engine/client/input/input.c
-index 712a86e..bca502d 100644
+index 712a86e..613e7ae 100644
 --- a/engine/client/input/input.c
 +++ b/engine/client/input/input.c
 @@ -41,6 +41,7 @@ static struct inputstate_s
  
  CVAR_DEFINE_AUTO( m_pitch, "0.022", FCVAR_ARCHIVE | FCVAR_FILTERABLE, "mouse pitch value" );
  CVAR_DEFINE_AUTO( m_yaw, "0.022", FCVAR_ARCHIVE | FCVAR_FILTERABLE, "mouse yaw value" );
-+CVAR_DEFINE_AUTO( strafe_scale, "25", FCVAR_ARCHIVE, "+strafe: sideways speed for every degree of turning the view would do" );
++CVAR_DEFINE_AUTO( strafe_scale, "120", FCVAR_ARCHIVE, "+strafe: sideways speed for every degree of turning the view would do" );
  CVAR_DEFINE_AUTO( m_ignore, DEFAULT_M_IGNORE, FCVAR_ARCHIVE | FCVAR_FILTERABLE, "ignore mouse events" );
  static CVAR_DEFINE_AUTO( look_filter, "0", FCVAR_ARCHIVE | FCVAR_FILTERABLE, "filter look events making it smoother" );
  static CVAR_DEFINE_AUTO( m_rawinput, "1", FCVAR_ARCHIVE | FCVAR_FILTERABLE, "enable mouse raw input" );
@@ -7918,7 +7918,7 @@ index 0000000..b1e2090
 +	return sv_practice_headshot.value && SV_Active() && !Host_IsDedicated() && SV_IsValidEdict( e ) && FBitSet( e->v.flags, FL_FAKECLIENT );
 +}
 diff --git a/ref/gl/gl_image.c b/ref/gl/gl_image.c
-index d89c089..20249d3 100644
+index d89c089..a29fe32 100644
 --- a/ref/gl/gl_image.c
 +++ b/ref/gl/gl_image.c
 @@ -69,8 +69,18 @@ static const char *GL_TargetToString( GLenum target )
@@ -7940,7 +7940,7 @@ index d89c089..20249d3 100644
  	if( FBitSet( tex->flags, TF_NEAREST ))
  		return false;
  
-@@ -423,6 +433,156 @@ static int GL_CalcMipmapCount( gl_texture_t *tex, qboolean haveBuffer )
+@@ -423,6 +433,170 @@ static int GL_CalcMipmapCount( gl_texture_t *tex, qboolean haveBuffer )
  	return mipcount + 1;
  }
  
@@ -7954,18 +7954,32 @@ index d89c089..20249d3 100644
 +static void GL_ApplyPicmip( gl_texture_t *tex, const rgbdata_t *pic )
 +{
 +	static cvar_t *r_picmip = NULL;
++	int steps;
 +
 +	if( !r_picmip )
 +		r_picmip = gEngfuncs.pfnGetCvarPointer( "r_picmip" );
 +
 +	// only plain 2D images can be resampled, HUD pictures and internal textures stay as is
-+	if( !r_picmip || tex->target != GL_TEXTURE_2D || tex->name[0] == '*' || GL_IsModelTexture( tex ) || FBitSet( tex->flags, TF_NOMIPMAP|TF_NORMALMAP ))
++	if( tex->target != GL_TEXTURE_2D || tex->name[0] == '*' || FBitSet( tex->flags, TF_NORMALMAP ))
 +		return;
 +
 +	if(( pic->type != PF_RGBA_32 && pic->type != PF_BGRA_32 ) || pic->numMips > 1 || pic->depth > 1 )
 +		return;
 +
-+	for( int i = bound( 0, (int)r_picmip->value, 3 ); i > 0 && tex->width > 32 && tex->height > 32; i-- )
++	if( !Q_strncmp( tex->name, "#models/player/", 15 ))
++	{
++		// gl_playermip: the textures of player models only, loaded again with vid_restart or a new map
++		steps = bound( 0, (int)gl_playermip.value, 4 );
++	}
++	else
++	{
++		if( !r_picmip || GL_IsModelTexture( tex ) || FBitSet( tex->flags, TF_NOMIPMAP ))
++			return;
++
++		steps = bound( 0, (int)r_picmip->value, 3 );
++	}
++
++	for( int i = steps; i > 0 && tex->width > 16 && tex->height > 16; i-- )
 +	{
 +		tex->width >>= 1;
 +		tex->height >>= 1;
@@ -8097,7 +8111,7 @@ index d89c089..20249d3 100644
  /*
  ================
  GL_SetTextureDimensions
-@@ -992,6 +1152,7 @@ static qboolean GL_UploadTexture( gl_texture_t *tex, rgbdata_t *pic )
+@@ -992,6 +1166,7 @@ static qboolean GL_UploadTexture( gl_texture_t *tex, rgbdata_t *pic )
  	}
  
  	GL_SetTextureDimensions( tex, pic->width, pic->height, pic->depth );
@@ -8105,7 +8119,7 @@ index d89c089..20249d3 100644
  	GL_SetTextureFormat( tex, pic->type, pic->flags );
  
  	tex->fogParams[0] = pic->fogParams[0];
-@@ -1170,6 +1331,11 @@ static void GL_ProcessImage( gl_texture_t *tex, rgbdata_t *pic )
+@@ -1170,6 +1345,11 @@ static void GL_ProcessImage( gl_texture_t *tex, rgbdata_t *pic )
  
  		if( FBitSet( tex->flags, TF_LUMINANCE ))
  			ClearBits( pic->flags, IMAGE_HAS_COLOR );
@@ -8142,14 +8156,14 @@ index 9163182..e73bfec 100644
  	gEngfuncs.Cvar_RegisterVariable( &r_ripple );
  	gEngfuncs.Cvar_RegisterVariable( &r_ripple_updatetime );
 diff --git a/ref/gl/gl_studio.c b/ref/gl/gl_studio.c
-index 39873fb..f351a2e 100644
+index 39873fb..b5734cc 100644
 --- a/ref/gl/gl_studio.c
 +++ b/ref/gl/gl_studio.c
 @@ -122,6 +122,7 @@ typedef struct
  // studio-related cvars
  CVAR_DEFINE_AUTO( r_studio_sort_textures, "0", FCVAR_GLCONFIG, "change draw order for additive meshes" );
  CVAR_DEFINE_AUTO( r_studio_drawelements, "1", FCVAR_GLCONFIG, "use glDrawElements for studiomodels" );
-+CVAR_DEFINE_AUTO( gl_playermip, "0", FCVAR_ARCHIVE, "less detailed textures of player models, every step halves the size (0 - off, GoldSrc compatible name)" );
++CVAR_DEFINE_AUTO( gl_playermip, "0", FCVAR_ARCHIVE, "less detailed textures of player models, every step halves the size, 0 - 4 (applied on load: vid_restart or a new map)" );
  CVAR_DEFINE_AUTO( r_studio_builtin_renderer, "0", 0, "use built-in studio model renderer instead of the one provided by client library (debugging)" );
  static cvar_t			*cl_righthand = NULL;
  
