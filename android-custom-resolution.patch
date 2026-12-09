@@ -188,10 +188,10 @@ index 0000000..a27de56
 +}
 diff --git a/engine/client/cl_cs2fx.c b/engine/client/cl_cs2fx.c
 new file mode 100644
-index 0000000..02317ee
+index 0000000..38bcb00
 --- /dev/null
 +++ b/engine/client/cl_cs2fx.c
-@@ -0,0 +1,904 @@
+@@ -0,0 +1,912 @@
 +/*
 +cl_cs2fx.c - optional kill banner, bullet tracers and recoil dot for CS-style games
 +
@@ -270,6 +270,10 @@ index 0000000..02317ee
 +
 +static CVAR_DEFINE_AUTO( cl_winmusic, "0", FCVAR_ARCHIVE, "play your music when your team wins or loses a round" );
 +static CVAR_DEFINE_AUTO( cl_winmusic_volume, "0.8", FCVAR_ARCHIVE, "round music volume, 0 - 1" );
++static CVAR_DEFINE_AUTO( cl_chams, "2", FCVAR_ARCHIVE, "tint of player models by team: 0 - off, 1 - enemies, 2 - both teams (nothing through walls)" );
++static CVAR_DEFINE_AUTO( cl_chams_enemy, "255 50 50", FCVAR_ARCHIVE, "color of enemies, red green blue 0 - 255" );
++static CVAR_DEFINE_AUTO( cl_chams_team, "60 140 255", FCVAR_ARCHIVE, "color of teammates, red green blue 0 - 255" );
++static CVAR_DEFINE_AUTO( cl_chams_strength, "0.5", FCVAR_ARCHIVE, "how much of the model color is replaced by the team color, 0 - 1" );
 +static CVAR_DEFINE_AUTO( cl_killsound, "1", FCVAR_ARCHIVE, "announcer voice for your kills (first blood, double kill, killing spree...)" );
 +static CVAR_DEFINE_AUTO( cl_killsound_volume, "1.0", FCVAR_ARCHIVE, "announcer volume, 0 - 1" );
 +static CVAR_DEFINE_AUTO( cl_killsound_window, "4.0", FCVAR_ARCHIVE, "seconds between two kills that count as a multi kill" );
@@ -1083,6 +1087,10 @@ index 0000000..02317ee
 +	Cvar_RegisterVariable( &cl_killfade );
 +	Cvar_RegisterVariable( &cl_winmusic );
 +	Cvar_RegisterVariable( &cl_winmusic_volume );
++	Cvar_RegisterVariable( &cl_chams );
++	Cvar_RegisterVariable( &cl_chams_enemy );
++	Cvar_RegisterVariable( &cl_chams_team );
++	Cvar_RegisterVariable( &cl_chams_strength );
 +	Cvar_RegisterVariable( &cl_killsound );
 +	Cvar_RegisterVariable( &cl_killsound_volume );
 +	Cvar_RegisterVariable( &cl_killsound_window );
@@ -2851,10 +2859,10 @@ index 0000000..cf7e5e3
 +}
 diff --git a/engine/client/cl_fxmenu.c b/engine/client/cl_fxmenu.c
 new file mode 100644
-index 0000000..2991a0d
+index 0000000..d403fe1
 --- /dev/null
 +++ b/engine/client/cl_fxmenu.c
-@@ -0,0 +1,396 @@
+@@ -0,0 +1,407 @@
 +/*
 +cl_fxmenu.c - touch menu for the extra settings of this build
 +
@@ -3024,6 +3032,17 @@ index 0000000..2991a0d
 +	{ "Co bong", "balls_size", "4 6 10 14 20", NULL },
 +	{ "Khoang cach", "balls_distance", "150 300 500 800 1200", NULL },
 +	{ "Bong bay", "balls_move", "0 1", NULL },
++} },
++{ "CHAMS PHE", {
++	{ "Che do", "cl_chams", "0 1 2", NULL },
++	{ "Do dam", "cl_chams_strength", "0.2 0.35 0.5 0.7 0.9", NULL },
++	{ "Dich: do", NULL, NULL, "cl_chams_enemy \"255 50 50\"" },
++	{ "Dich: cam", NULL, NULL, "cl_chams_enemy \"255 140 20\"" },
++	{ "Dich: tim", NULL, NULL, "cl_chams_enemy \"190 70 255\"" },
++	{ "Dich: vang", NULL, NULL, "cl_chams_enemy \"255 230 40\"" },
++	{ "Ban: xanh duong", NULL, NULL, "cl_chams_team \"60 140 255\"" },
++	{ "Ban: xanh la", NULL, NULL, "cl_chams_team \"70 220 90\"" },
++	{ "Ban: xanh ngoc", NULL, NULL, "cl_chams_team \"40 220 220\"" },
 +} },
 +{ "PRE-AIM", {
 +	{ "Bat dau (1 bot)", NULL, NULL, "fx_menu 0;preaim_start 1" },
@@ -8254,7 +8273,7 @@ index 9163182..e73bfec 100644
  	gEngfuncs.Cvar_RegisterVariable( &r_ripple );
  	gEngfuncs.Cvar_RegisterVariable( &r_ripple_updatetime );
 diff --git a/ref/gl/gl_studio.c b/ref/gl/gl_studio.c
-index 39873fb..b5734cc 100644
+index 39873fb..ba70093 100644
 --- a/ref/gl/gl_studio.c
 +++ b/ref/gl/gl_studio.c
 @@ -122,6 +122,7 @@ typedef struct
@@ -8273,7 +8292,128 @@ index 39873fb..b5734cc 100644
  static float m_flGaitMovement;
  static int g_nTopColor, g_nBottomColor;	// remap colors
  static int g_nFaceFlags, g_nForceFaceFlags;
-@@ -1470,6 +1472,45 @@ static void R_LightStrength( int bone, vec3_t localpos, vec4_t light[MAX_LOCALLI
+@@ -1428,12 +1430,120 @@ static void R_LightLambert( vec4_t light[MAX_LOCALLIGHTS], const vec3_t normal,
+ 	}
+ }
+ 
++/*
++====================
++Team chams
++
++cl_chams 1 - enemies, 2 - both teams. Only the colors of the player model are changed,
++nothing is drawn through walls, so it gives no advantage over the normal picture.
++cl_chams_enemy, cl_chams_team - "r g b" colors, cl_chams_strength - 0 - 1
++====================
++*/
++static struct
++{
++	qboolean active;       // the player model that is drawn now gets a tint
++	float    tint[3];      // 0 - 1
++	float    strength;
++} g_chams;
++
++static int R_StudioTeamOfModel( const char *model )
++{
++	static const char *const terrorists[] = { "terror", "leet", "arctic", "guerilla", "militia" };
++	static const char *const counters[] = { "urban", "gsg9", "sas", "gign", "spetsnaz", "vip" };
++
++	for( int i = 0; i < ARRAYSIZE( terrorists ); i++ )
++		if( !Q_stricmp( model, terrorists[i] ))
++			return 1;
++
++	for( int i = 0; i < ARRAYSIZE( counters ); i++ )
++		if( !Q_stricmp( model, counters[i] ))
++			return 2;
++
++	return 0;
++}
++
++static void R_StudioParseColor( const char *string, const float fallback[3], float out[3] )
++{
++	char *end;
++	long v[3];
++	const char *p = string;
++
++	for( int i = 0; i < 3; i++ )
++	{
++		v[i] = strtol( p, &end, 10 );
++
++		if( end == p )
++		{
++			VectorCopy( fallback, out );
++			return;
++		}
++
++		p = end;
++	}
++
++	for( int i = 0; i < 3; i++ )
++		out[i] = bound( 0, v[i], 255 ) / 255.0f;
++}
++
++static void R_StudioChamsSetup( int playerIndex )
++{
++	static cvar_t *chams, *enemy, *team, *strength;
++	static const float defEnemy[3] = { 1.0f, 0.2f, 0.2f };
++	static const float defTeam[3] = { 0.25f, 0.55f, 1.0f };
++
++	g_chams.active = false;
++
++	if( !chams )
++	{
++		chams = gEngfuncs.pfnGetCvarPointer( "cl_chams" );
++		enemy = gEngfuncs.pfnGetCvarPointer( "cl_chams_enemy" );
++		team = gEngfuncs.pfnGetCvarPointer( "cl_chams_team" );
++		strength = gEngfuncs.pfnGetCvarPointer( "cl_chams_strength" );
++	}
++
++	if( !chams || !enemy || !team || !strength || chams->value < 1.0f )
++		return;
++
++	// the viewer's team, spectators see no tint
++	const player_info_t *me = gEngfuncs.pfnPlayerInfo( gp_cl->playernum );
++	const player_info_t *him = gEngfuncs.pfnPlayerInfo( playerIndex );
++
++	if( !me || !him || me->spectator || playerIndex == gp_cl->playernum )
++		return;
++
++	const int myTeam = R_StudioTeamOfModel( me->model );
++	const int hisTeam = R_StudioTeamOfModel( him->model );
++
++	if( !myTeam || !hisTeam )
++		return;
++
++	if( myTeam != hisTeam )
++		R_StudioParseColor( enemy->string, defEnemy, g_chams.tint );
++	else if( chams->value >= 2.0f )
++		R_StudioParseColor( team->string, defTeam, g_chams.tint );
++	else return;
++
++	g_chams.strength = bound( 0.0f, strength->value, 1.0f );
++	g_chams.active = g_chams.strength > 0.0f;
++}
++
+ static void R_StudioSetColorArray( short *ptricmds, vec3_t *pstudionorms, byte *color )
+ {
+ 	float	*lv = (float *)g_studio.lightvalues[ptricmds[1]];
+ 
+ 	color[3] = tr.blend * 255;
+ 	R_LightLambert( g_studio.lightpos[ptricmds[0]], pstudionorms[ptricmds[1]], lv, color );
++
++	// only the body of the player, weapons have another header
++	if( g_chams.active && m_pPlayerHeader && m_pStudioHeader == m_pPlayerHeader )
++	{
++		// the tint keeps the light of the map, dark places stay a bit dark
++		float lum = ( color[0] + color[1] + color[2] ) / 765.0f;
++		lum = Q_max( lum, 0.35f );
++
++		for( int i = 0; i < 3; i++ )
++			color[i] = color[i] + ( g_chams.tint[i] * lum * 255.0f - color[i] ) * g_chams.strength;
++	}
+ }
+ 
+ static void R_StudioSetColorBegin( short *ptricmds, vec3_t *pstudionorms )
+@@ -1470,6 +1580,45 @@ static void R_LightStrength( int bone, vec3_t localpos, vec4_t light[MAX_LOCALLI
  	}
  }
  
@@ -8319,7 +8459,7 @@ index 39873fb..b5734cc 100644
  /*
  ===============
  R_StudioSetupSkin
-@@ -1492,7 +1533,14 @@ static void R_StudioSetupSkin( studiohdr_t *ptexturehdr, int index )
+@@ -1492,7 +1641,14 @@ static void R_StudioSetupSkin( studiohdr_t *ptexturehdr, int index )
  
  	if( r_lightmap->value && !r_fullbright->value )
  		GL_Bind( XASH_TEXTURE0, tr.whiteTexture );
@@ -8335,7 +8475,7 @@ index 39873fb..b5734cc 100644
  }
  
  /*
-@@ -2970,7 +3018,7 @@ R_StudioDrawPlayer
+@@ -2970,7 +3126,7 @@ R_StudioDrawPlayer
  
  ===============
  */
@@ -8344,15 +8484,16 @@ index 39873fb..b5734cc 100644
  {
  	alight_t	lighting;
  	vec3_t	dir;
-@@ -2985,6 +3033,7 @@ static int R_StudioDrawPlayer( int flags, entity_state_t *pplayer )
+@@ -2985,6 +3141,8 @@ static int R_StudioDrawPlayer( int flags, entity_state_t *pplayer )
  		return 0;
  
  	R_StudioSetHeader((studiohdr_t *)gEngfuncs.Mod_Extradata( mod_studio, RI.currentmodel ));
 +	m_pPlayerHeader = m_pStudioHeader;
++	R_StudioChamsSetup( m_nPlayerIndex );
  
  	if( pplayer->gaitsequence )
  	{
-@@ -3104,6 +3153,14 @@ static int R_StudioDrawPlayer( int flags, entity_state_t *pplayer )
+@@ -3104,6 +3262,15 @@ static int R_StudioDrawPlayer( int flags, entity_state_t *pplayer )
  	return 1;
  }
  
@@ -8361,13 +8502,14 @@ index 39873fb..b5734cc 100644
 +	int result = R_StudioDrawPlayerInternal( flags, pplayer );
 +
 +	m_pPlayerHeader = NULL;
++	g_chams.active = false;
 +	return result;
 +}
 +
  /*
  ===============
  R_StudioDrawModel
-@@ -3319,6 +3376,39 @@ void R_RunViewmodelEvents( void )
+@@ -3319,6 +3486,39 @@ void R_RunViewmodelEvents( void )
  R_DrawViewModel
  =================
  */
@@ -8407,7 +8549,7 @@ index 39873fb..b5734cc 100644
  void R_DrawViewModel( void )
  {
  	cl_entity_t	*view = tr.viewent;
-@@ -3348,6 +3438,8 @@ void R_DrawViewModel( void )
+@@ -3348,6 +3548,8 @@ void R_DrawViewModel( void )
  	pglDepthRange( gldepthmin, gldepthmin + VIEWMODEL_DEPTH_RANGE * ( gldepthmax - gldepthmin ));
  	RI.currentmodel = RI.currententity->model;
  
@@ -8416,7 +8558,7 @@ index 39873fb..b5734cc 100644
  	switch( RI.currententity->model->type )
  	{
  	case mod_alias:
-@@ -3361,6 +3453,13 @@ void R_DrawViewModel( void )
+@@ -3361,6 +3563,13 @@ void R_DrawViewModel( void )
  
  	// restore depth range
  	pglDepthRange( gldepthmin, gldepthmax );
