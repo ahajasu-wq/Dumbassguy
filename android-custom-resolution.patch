@@ -2859,10 +2859,10 @@ index 0000000..cf7e5e3
 +}
 diff --git a/engine/client/cl_fxmenu.c b/engine/client/cl_fxmenu.c
 new file mode 100644
-index 0000000..d403fe1
+index 0000000..92c8e82
 --- /dev/null
 +++ b/engine/client/cl_fxmenu.c
-@@ -0,0 +1,407 @@
+@@ -0,0 +1,416 @@
 +/*
 +cl_fxmenu.c - touch menu for the extra settings of this build
 +
@@ -3054,6 +3054,15 @@ index 0000000..d403fe1
 +	{ "Xoa cho vua luu", NULL, NULL, "preaim_undo" },
 +	{ "Xoa het cua map nay", NULL, NULL, "preaim_clear" },
 +	{ "Xem so cho da luu", NULL, NULL, "toggleconsole;preaim_list" },
++} },
++{ "KE GOC", {
++	{ "Bat dau (10 lan)", NULL, NULL, "fx_menu 0;reflex_hold 10" },
++	{ "Bat dau (30 lan)", NULL, NULL, "fx_menu 0;reflex_hold 30" },
++	{ "Dung", NULL, NULL, "reflex_stop" },
++	{ "Luu cho bot hien (dung dung cho do)", NULL, NULL, "fx_menu 0;reflex_spot_add" },
++	{ "Xoa cho vua luu", NULL, NULL, "reflex_spot_undo" },
++	{ "Xoa het cua map nay", NULL, NULL, "reflex_spot_clear" },
++	{ "Xem so cho da luu", NULL, NULL, "toggleconsole;reflex_spot_list" },
 +} },
 +};
 +
@@ -6711,10 +6720,10 @@ index f146b9f..82869fc 100644
  	{
 diff --git a/engine/server/sv_practice.c b/engine/server/sv_practice.c
 new file mode 100644
-index 0000000..b1e2090
+index 0000000..0120810
 --- /dev/null
 +++ b/engine/server/sv_practice.c
-@@ -0,0 +1,1319 @@
+@@ -0,0 +1,1496 @@
 +/*
 +sv_practice.c - offline practice tools for the host of a listen server
 +
@@ -6784,6 +6793,8 @@ index 0000000..b1e2090
 +		double   since;   // when it appeared
 +		int      rounds, done, hits;
 +		int      total, best; // milliseconds
++		qboolean hold;    // the bot appears at the saved places, not at random
++		int      last;    // the place that was used last
 +	} reflex;
 +} practice;
 +
@@ -7594,6 +7605,129 @@ index 0000000..b1e2090
 +	SV_Practice_ReflexStop();
 +}
 +
++// places where the bot appears in the hold mode: a gap, a door... saved in holdspot_<map>.txt
++#define HOLDSPOT_MAX 24
++
++static struct
++{
++	int    spawncount;
++	int    count;
++	vec3_t pos[HOLDSPOT_MAX];
++} holdspot;
++
++static void SV_Holdspot_Save( void )
++{
++	char path[MAX_QPATH], text[HOLDSPOT_MAX * 64];
++	int len = 0;
++
++	Q_snprintf( path, sizeof( path ), "holdspot_%s.txt", sv.name );
++
++	for( int i = 0; i < holdspot.count; i++ )
++		len += Q_snprintf( text + len, sizeof( text ) - len, "spot %g %g %g\n", holdspot.pos[i][0], holdspot.pos[i][1], holdspot.pos[i][2] );
++
++	FS_WriteFile( path, text, len );
++}
++
++static void SV_Holdspot_Check( void )
++{
++	char path[MAX_QPATH], token[64];
++	fs_offset_t size = 0;
++
++	if( holdspot.spawncount == svs.spawncount )
++		return;
++
++	memset( &holdspot, 0, sizeof( holdspot ));
++	holdspot.spawncount = svs.spawncount;
++
++	Q_snprintf( path, sizeof( path ), "holdspot_%s.txt", sv.name );
++
++	byte *data = FS_LoadFile( path, &size, false );
++
++	if( !data )
++		return;
++
++	char *pfile = (char *)data;
++
++	while(( pfile = COM_ParseFile( pfile, token, sizeof( token ))) != NULL )
++	{
++		float v[3];
++
++		if( Q_strcmp( token, "spot" ))
++			continue;
++
++		for( int i = 0; i < 3; i++ )
++		{
++			pfile = COM_ParseFile( pfile, token, sizeof( token ));
++			if( !pfile ) break;
++			v[i] = Q_atof( token );
++		}
++
++		if( !pfile )
++			break;
++
++		if( holdspot.count < HOLDSPOT_MAX )
++			VectorSet( holdspot.pos[holdspot.count++], v[0], v[1], v[2] );
++	}
++
++	Mem_Free( data );
++}
++
++static void SV_Holdspot_Add_f( void )
++{
++	sv_client_t *host_cl = SV_Practice_Host();
++
++	if( !host_cl )
++	{
++		Con_Printf( "reflex_spot_add: only works on your own server\n" );
++		return;
++	}
++
++	SV_Holdspot_Check();
++
++	if( holdspot.count >= HOLDSPOT_MAX )
++	{
++		SV_Practice_ReflexSay( "Day roi, xoa bot cho bang reflex_spot_clear" );
++		return;
++	}
++
++	VectorCopy( host_cl->edict->v.origin, holdspot.pos[holdspot.count] );
++	holdspot.count++;
++	SV_Holdspot_Save();
++
++	char text[64];
++	Q_snprintf( text, sizeof( text ), "Da luu cho bot hien ra #%i", holdspot.count );
++	SV_Practice_ReflexSay( text );
++}
++
++static void SV_Holdspot_Undo_f( void )
++{
++	SV_Holdspot_Check();
++
++	if( holdspot.count > 0 )
++		holdspot.count--;
++
++	SV_Holdspot_Save();
++	SV_Practice_ReflexSay( "Da xoa cho cuoi" );
++}
++
++static void SV_Holdspot_Clear_f( void )
++{
++	SV_Holdspot_Check();
++	holdspot.count = 0;
++	SV_Holdspot_Save();
++	SV_Practice_ReflexSay( "Da xoa het cho bot hien ra" );
++}
++
++static void SV_Holdspot_List_f( void )
++{
++	SV_Holdspot_Check();
++
++	Con_Printf( "%i place(s) on %s\n", holdspot.count, sv.name );
++
++	for( int i = 0; i < holdspot.count; i++ )
++		Con_Printf( "  #%i  %g %g %g\n", i + 1, holdspot.pos[i][0], holdspot.pos[i][1], holdspot.pos[i][2] );
++}
++
 +// random standing place in front of the player which he can see
 +static qboolean SV_Practice_ReflexPosition( edict_t *player, vec3_t out )
 +{
@@ -7661,7 +7795,27 @@ index 0000000..b1e2090
 +		if( sv.time < practice.reflex.next )
 +			return;
 +
-+		if( !SV_Practice_ReflexPosition( host_cl->edict, pos ))
++		if( practice.reflex.hold )
++		{
++			SV_Holdspot_Check();
++
++			if( holdspot.count < 1 )
++			{
++				SV_Practice_ReflexSay( "Het cho bot hien, dung ke goc" );
++				SV_Practice_ReflexStop();
++				return;
++			}
++
++			int pick = COM_RandomLong( 0, holdspot.count - 1 );
++
++			// do not repeat the same place when there are others
++			if( holdspot.count > 1 && pick == practice.reflex.last )
++				pick = ( pick + 1 + COM_RandomLong( 0, holdspot.count - 2 )) % holdspot.count;
++
++			practice.reflex.last = pick;
++			VectorCopy( holdspot.pos[pick], pos );
++		}
++		else if( !SV_Practice_ReflexPosition( host_cl->edict, pos ))
 +		{
 +			practice.reflex.next = sv.time + 0.5;
 +			SV_Practice_ReflexSay( "Hay nhin ra cho trong" );
@@ -7684,7 +7838,7 @@ index 0000000..b1e2090
 +	}
 +}
 +
-+static void SV_Practice_ReflexStart_f( void )
++static void SV_Practice_ReflexBegin( qboolean hold )
 +{
 +	sv_client_t *host_cl = SV_Practice_Host();
 +	int chosen = -1;
@@ -7725,13 +7879,40 @@ index 0000000..b1e2090
 +	memset( &practice.reflex, 0, sizeof( practice.reflex ));
 +	practice.reflex.slot = chosen + 1;
 +	practice.reflex.rounds = Cmd_Argc() > 1 ? bound( 1, Q_atoi( Cmd_Argv( 1 )), 100 ) : 10;
++	practice.reflex.hold = hold;
++	practice.reflex.last = -1;
 +
 +	// stands still and doesn't shoot while pinned
 +	practice.pin[chosen].active = true;
 +	VectorCopy( svs.clients[chosen].edict->v.origin, practice.pin[chosen].origin );
 +
 +	SV_Practice_ReflexWait();
-+	SV_Practice_ReflexSay( "Tap phan xa: bot hien ra thi ban trung" );
++	SV_Practice_ReflexSay( hold ? "Ke goc: bot hien ra o cho da luu thi ban trung" : "Tap phan xa: bot hien ra thi ban trung" );
++}
++
++static void SV_Practice_ReflexStart_f( void )
++{
++	SV_Practice_ReflexBegin( false );
++}
++
++// hold an angle: the bot appears at the saved places only
++static void SV_Practice_ReflexHold_f( void )
++{
++	if( !SV_Practice_Host( ))
++	{
++		Con_Printf( "reflex_hold: only works on your own server\n" );
++		return;
++	}
++
++	SV_Holdspot_Check();
++
++	if( !holdspot.count )
++	{
++		SV_Practice_ReflexSay( "Chua co cho nao: dung o cho bot se hien ra, go reflex_spot_add" );
++		return;
++	}
++
++	SV_Practice_ReflexBegin( true );
 +}
 +
 +/*
@@ -8019,6 +8200,11 @@ index 0000000..b1e2090
 +	Cmd_AddRestrictedCommand( "bot_place", SV_Practice_BotPlace_f, "put a standing target bot where you aim" );
 +	Cmd_AddRestrictedCommand( "reflex_start", SV_Practice_ReflexStart_f, "reaction time training with a bot" );
 +	Cmd_AddRestrictedCommand( "reflex_stop", SV_Practice_ReflexStop, "stop reaction time training" );
++	Cmd_AddRestrictedCommand( "reflex_hold", SV_Practice_ReflexHold_f, "reaction time training: the bot appears at the saved places, to hold an angle" );
++	Cmd_AddRestrictedCommand( "reflex_spot_add", SV_Holdspot_Add_f, "save where you stand as a place where the bot appears" );
++	Cmd_AddRestrictedCommand( "reflex_spot_undo", SV_Holdspot_Undo_f, "remove the last saved hold place" );
++	Cmd_AddRestrictedCommand( "reflex_spot_clear", SV_Holdspot_Clear_f, "remove all saved hold places on this map" );
++	Cmd_AddRestrictedCommand( "reflex_spot_list", SV_Holdspot_List_f, "list saved hold places" );
 +	Cmd_AddRestrictedCommand( "bot_release", SV_Practice_BotRelease_f, "free placed bots" );
 +	Cmd_AddRestrictedCommand( "preaim_add", SV_Preaim_Add_f, "pre-aim: save the place where you aim as a place for a bot" );
 +	Cmd_AddRestrictedCommand( "preaim_here", SV_Preaim_Here_f, "pre-aim: save where you stand as the start place" );
